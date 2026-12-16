@@ -1,0 +1,80 @@
+# `daw` — Next Steps & Session Handoff
+
+## Current State (Milestone 0.1 Complete)
+
+The headless kernel (`daw-core`), deterministic CPU synth (`builtin_synth`), isolated YuE2 worker bridge (`YuE2Adapter` + `workers/yue2_worker.py`), CLI (`daw_cli`), and zero-dependency MCP stdio server (`daw_mcp`) are implemented and verified.
+
+Run the verification suite anytime with:
+
+```bash
+cd /home/henri/daw
+PYTHONPATH=src pytest -v
+```
+
+---
+
+## Ordered Roadmap for Upcoming Sessions
+
+### 1. Verify `YuE2Adapter` on Local GPU
+- [ ] Run a live GPU smoke test against the existing `/home/henri/YuE/.venv` environment:
+  ```bash
+  cd /home/henri/daw
+  PYTHONPATH=src python3 -m daw_cli.main init /tmp/yue2-smoke.daw --name "YuE2 Smoke" --bpm 96 --key G
+  PYTHONPATH=src python3 -m daw_cli.main add-track /tmp/yue2-smoke.daw --id mix --name "Draft Mix" --role other --adapter yue2
+  PYTHONPATH=src python3 -m daw_cli.main chords /tmp/yue2-smoke.daw --start-bar 1 --end-bar 5 --spec "1:Gmaj7 2:Em7 3:Am7 4:D7"
+  PYTHONPATH=src python3 -m daw_cli.main render /tmp/yue2-smoke.daw --track mix --start-bar 1 --end-bar 5
+  ```
+- [ ] Add `action="plan"` support to `YuE2Adapter` so `daw` can request a symbolic plan (`score.abc`) first, inspect/edit it in the Project Graph, and render audio in a separate step.
+- [ ] Verify VRAM cleanup after `yue2_worker.py` exits so the next GPU worker always starts with full free VRAM.
+
+### 2. Build the `Analyzer` Workers & `Project.explode_mix()`
+- [ ] **`workers/separator_worker.py` + `src/daw_adapters/separator.py`**: Wrap **BS-RoFormer** (via `audio-separator`) or **Demucs** in an isolated venv to split a stereo draft mix into stems (`lead_vocal`, `drums`, `bass`, `guitar`, `keys`, `other`).
+- [ ] **`workers/transcriber_worker.py` + `src/daw_adapters/transcriber.py`**: Wrap beat-tracking + **Basic Pitch** / **YourMT3+** (polyphonic stems) and **SheetSage2** (lead melody + chords).
+- [ ] **Beat-warping in `daw_core/audio.py`**: Add tempo/beat-map warping (`pyrubberband` with `ffmpeg` fallback) so drifting AI stems lock tightly to the master beat grid before slicing.
+- [ ] **`Project.explode_mix(...)`**: Split an extrapolated mix into beat-aligned tracks, transcribe each stem into its symbolic lane, extract an 8–10s timbre anchor clip (`TrackIdentity(type="audio_anchor", ...)`), and automatically keep pinned seed bars untouched.
+
+### 3. Build Local Edit & Identity-Locking Adapters
+- [ ] **`src/daw_adapters/sfizz.py`**: Deterministic MIDI → 48 kHz stereo FLAC renderer using `sfizz` (or `FluidSynth`) so any track can toggle to a fixed instrument bank with exact note control.
+- [ ] **Context audio wiring in `Project.render_region(...)`**: Populate `GenerateRequest.context_audio` and `InpaintRequest` with pre/post-roll audio (e.g., ±2 bars) and active sibling stems in the edit window.
+- [ ] **`workers/inpainter_worker.py` + `src/daw_adapters/inpainter.py`**: Wrap **ACE-Step** repainting (and/or **VampNet**) for localized `[start_bar, end_bar)` audio/lyric regeneration.
+- [ ] **`workers/timbre_worker.py` + `src/daw_adapters/timbre_locker.py`**: Wrap **Seed-VC** (or **RVC**) anchored to `track.identity.artifact_sha256` so locally edited/synthesized vocal phrases keep the original singer's voice.
+
+### 4. Pass the Phase 1 "4-Bar Lick" GPU Vertical Slice
+Execute the full loop on a real recorded 4-bar lick and verify all 5 acceptance checks in [DESIGN.md](./DESIGN.md):
+1. Ingest 4-bar lick → beat-align + transcribe + pin bars `1..5`.
+2. Extrapolate to 16 bars (`YuE2Adapter` or `ACEStepAdapter`).
+3. Explode to beat-aligned stems + symbolic lanes + identity anchors.
+4. Perform two surgical 2-bar edits:
+   - **Test A**: Edit 2 bars of bass notes → re-render deterministically (`sfizz`).
+   - **Test B**: Edit 2 bars of vocal melody/lyrics → repaint/synthesize + lock singer identity (`Seed-VC`) → beat-aligned equal-power splice.
+5. Verify bit-identical pinned seed & untouched bars, clean seams, grid lock, audible singer continuity, and clean single-GPU VRAM handoffs.
+
+### 5. Live Human + LLM Co-Editing via MCP
+- [ ] Register `daw-mcp` in your MCP client configuration:
+  ```json
+  {
+    "mcpServers": {
+      "daw": {
+        "command": "python3",
+        "args": ["-m", "daw_mcp.server", "--project", "/path/to/my-song.daw"],
+        "env": {
+          "PYTHONPATH": "/home/henri/daw/src"
+        }
+      }
+    }
+  }
+  ```
+- [ ] Expose new tools in `src/daw_mcp/server.py` as Phase 1 lands: `ingest_seed`, `extrapolate`, `explode_mix`, `inpaint_region`, and `lock_timbre`.
+- [ ] Test a real bounded co-editing session (e.g., pinning seed lick + drums while asking an LLM to reharmonize bars 9–16 and render two takes for A/B comparison).
+
+### 6. Decoupled Interactive Clients (Phase 3)
+- [ ] **Playback / Transport Client**: Lightweight real-time audio player tracking `daw-core` clips and active takes.
+- [ ] **GUI / Piano Roll Client**: Thin browser multitrack canvas (WebAudio + waveform/piano-roll/pin overlays talking to a small HTTP/WebSocket daemon over `daw-core`) or a scriptable bridge to REAPER / Ardour.
+- [ ] **Plugin Host Adapter**: Headless VST3 / LV2 / CLAP renderer implementing the `Generator` (and optional effect-chain) protocol.
+
+---
+
+## Known Small Improvements to Keep in Mind
+- `export_yue2_abc` currently projects pitches in `K:C` with explicit sharps (valid under YuE2's native ABC validator); later enhance it to emit native key signatures matching `grid.key` and flat spellings where appropriate.
+- Add `soundfile` (`uv pip install -e ".[audio,dev]"`) when setting up a dedicated `.venv` for `/home/henri/daw` for faster native FLAC I/O without shelling out to `ffmpeg`.
+- Add crossfade collar extension (rendering ±20–100 ms extra audio before/after `[start_bar, end_bar)`) for neural renderers so boundary crossfades blend natural audio tails rather than hard-clipped edges.

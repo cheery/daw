@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "daw"
+version = "0.1.0"
+description = "A modular, local-first hybrid generative DAW with MCP control"
+readme = "CHARTER.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+audio = [
+    "soundfile>=0.12",
+    "scipy>=1.13",
+]
+mcp = [
+    "mcp>=1.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+daw = "daw_cli.main:main"
+daw-mcp = "daw_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/daw_core",
+    "src/daw_adapters",
+    "src/daw_cli",
+    "src/daw_mcp",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
