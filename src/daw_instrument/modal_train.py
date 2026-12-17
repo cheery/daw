@@ -185,32 +185,155 @@ def setup_assets(urmp_url: str = "", skip_urmp: bool = False) -> dict[str, Any]:
     memory=16384,
     timeout=3600,
 )
-def setup_stage1(skip_guitarset: bool = False) -> dict[str, Any]:
-    """Download Stage 1 datasets (GTSinger European studio vocals + GuitarSet acoustic guitar) onto Modal Volume."""
+def setup_stage1(max_wavs_per_singer: int = 160, skip_guitarset: bool = False) -> dict[str, Any]:
+    """Download Stage 1 datasets (GTSinger EN/DE/IT/ES via direct CDN + GuitarSet from Zenodo) onto Modal Volume."""
+    import urllib.parse
     import zipfile
-    from huggingface_hub import snapshot_download
+    from concurrent.futures import ThreadPoolExecutor
 
-    # 1. Ensure GTSinger (English, German, Italian, Spanish — Vibrato & Breathy include Control_Group natural singing)
+    # 1. GTSinger: fetch processed/{Lang}/metadata.json (4 files total!) and download balanced WAVs directly from CDN
     gts_dir = Path(VOL_MOUNT) / "gtsinger"
     gts_dir.mkdir(parents=True, exist_ok=True)
-    existing_gts = list(gts_dir.rglob("*.wav"))
-    if len(existing_gts) >= 500:
-        print(f"[setup_stage1] GTSinger already present ({len(existing_gts)} WAVs), skipping download.", flush=True)
+    existing_gts = [p for p in gts_dir.rglob("*.wav") if p.with_suffix(".json").is_file()]
+    if len(existing_gts) >= 800:
+        print(f"[setup_stage1] GTSinger already present ({len(existing_gts)} paired WAV+JSONs), skipping download.", flush=True)
     else:
-        patterns: list[str] = []
+        base_resolve = "https://huggingface.co/datasets/GTSinger/GTSinger/resolve/main/"
+        selected_items: list[dict[str, Any]] = []
+
         for lang in ("English", "German", "Italian", "Spanish"):
-            for tech in ("Vibrato", "Breathy"):
-                patterns.append(f"{lang}/*/{tech}/**/*.wav")
-                patterns.append(f"{lang}/*/{tech}/**/*.json")
-        print(f"[setup_stage1] Downloading GTSinger (EN/DE/IT/ES Vibrato+Breathy) to {gts_dir}...", flush=True)
-        snapshot_download(
-            repo_id="GTSinger/GTSinger",
-            repo_type="dataset",
-            local_dir=str(gts_dir),
-            allow_patterns=patterns,
-        )
-        existing_gts = list(gts_dir.rglob("*.wav"))
-        print(f"[setup_stage1] Downloaded {len(existing_gts)} GTSinger vocal WAVs.", flush=True)
+            meta_url = f"{base_resolve}processed/{lang}/metadata.json"
+            print(f"[setup_stage1] Fetching {lang} metadata.json...", flush=True)
+            req = urllib.request.Request(meta_url, headers={"User-Agent": "daw-instrument/0.2"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                entries = json.loads(resp.read().decode("utf-8"))
+
+            # Group by singer -> song, preferring natural Control_Group & Vibrato_Group & Breathy_Group
+            by_singer_song: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for item in entries:
+                wav_fn = str(item.get("wav_fn", ""))
+                if not wav_fn.endswith(".wav"):
+                    continue
+                if not any(g in wav_fn for g in ("Control_Group", "Vibrato_Group", "Breathy_Group")):
+                    continue
+                ph_durs = item.get("ph_durs") or []
+                ep_pitches = item.get("ep_pitches") or []
+                if len(ph_durs) != len(ep_pitches) or not ph_durs:
+                    continue
+                tot_dur = sum(float(x) for x in ph_durs)
+                if tot_dur < 3.5 or tot_dur > 22.0:
+                    continue
+                words = [str(w).strip() for w in (item.get("txt") or []) if str(w).strip() not in {"", "<SP>", "<AP>"}]
+                if len(words) < 3:
+                    continue
+                singer = str(item.get("singer") or "unknown")
+                parts = wav_fn.split("/")
+                song = parts[3] if len(parts) >= 5 else parts[-2]
+                by_singer_song.setdefault(singer, {}).setdefault(song, []).append(item)
+
+            # Round-robin across songs per singer so every singer has maximal song diversity for disjoint refs
+            rng = random.Random(42)
+            for singer, songs_map in sorted(by_singer_song.items()):
+                song_queues = {}
+                for song, items in sorted(songs_map.items()):
+                    # Prefer Control_Group first inside each song
+                    items_sorted = sorted(items, key=lambda it: (0 if "Control_Group" in it["wav_fn"] else 1, it["wav_fn"]))
+                    song_queues[song] = items_sorted
+                song_names = list(song_queues.keys())
+                rng.shuffle(song_names)
+                picked: list[dict[str, Any]] = []
+                while len(picked) < max_wavs_per_singer and song_names:
+                    next_songs = []
+                    for sname in song_names:
+                        q = song_queues[sname]
+                        if q and len(picked) < max_wavs_per_singer:
+                            picked.append(q.pop(0))
+                        if q:
+                            next_songs.append(sname)
+                    song_names = next_songs
+                selected_items.extend(picked)
+                print(f"[setup_stage1] Selected {len(picked)} phrases for {lang}/{singer} ({len(songs_map)} songs).", flush=True)
+
+        print(f"[setup_stage1] Downloading {len(selected_items)} GTSinger WAVs directly from HF CDN...", flush=True)
+
+        def _write_meta_json_from_item(item: dict[str, Any], json_dst: Path) -> None:
+            # Convert phoneme durations + ep_pitches into clean merged GuideNote records compatible with parse_gtsinger_json
+            ph_durs = item.get("ph_durs") or []
+            ep_pitches = item.get("ep_pitches") or []
+            merged_pitches: list[int] = []
+            merged_starts: list[float] = []
+            merged_ends: list[float] = []
+            t = 0.0
+            for dur_raw, p_raw in zip(ph_durs, ep_pitches):
+                dur = float(dur_raw)
+                p = int(round(float(p_raw)))
+                if p > 0:
+                    if merged_pitches and merged_pitches[-1] == p and abs(merged_ends[-1] - t) < 1e-3:
+                        merged_ends[-1] = round(t + dur, 4)
+                    else:
+                        merged_pitches.append(p)
+                        merged_starts.append(round(t, 4))
+                        merged_ends.append(round(t + dur, 4))
+                t += dur
+            words = [str(w).strip() for w in (item.get("txt") or []) if str(w).strip() not in {"", "<SP>", "<AP>"}]
+            # Store notes on first word entry and remaining words cleanly for parse_gtsinger_json
+            out_list: list[dict[str, Any]] = []
+            meta_fields = {
+                "singing_method": str(item.get("singing_method", "pop")),
+                "pace": str(item.get("pace", "moderate")),
+                "range": str(item.get("range", "medium")),
+                "emotion": str(item.get("emotion", "neutral")),
+            }
+            for w_idx, w in enumerate(words):
+                rec: dict[str, Any] = {"word": w, **meta_fields}
+                if w_idx == 0:
+                    rec["note"] = merged_pitches
+                    rec["note_start"] = merged_starts
+                    rec["note_end"] = merged_ends
+                else:
+                    rec["note"] = []
+                    rec["note_start"] = []
+                    rec["note_end"] = []
+                out_list.append(rec)
+            json_dst.parent.mkdir(parents=True, exist_ok=True)
+            json_dst.write_text(json.dumps(out_list, ensure_ascii=False), encoding="utf-8")
+
+        def _dl_one(item: dict[str, Any]) -> bool:
+            wav_fn = str(item["wav_fn"])
+            wav_dst = gts_dir / wav_fn
+            json_dst = wav_dst.with_suffix(".json")
+            if wav_dst.is_file() and wav_dst.stat().st_size > 10000 and json_dst.is_file():
+                return True
+            wav_dst.parent.mkdir(parents=True, exist_ok=True)
+            url = base_resolve + urllib.parse.quote(wav_fn)
+            for attempt in range(4):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "daw-instrument/0.2"})
+                    tmp_p = wav_dst.with_suffix(".wav.tmp")
+                    with urllib.request.urlopen(req, timeout=60) as resp, tmp_p.open("wb") as fh:
+                        shutil.copyfileobj(resp, fh, length=262144)
+                    tmp_p.replace(wav_dst)
+                    _write_meta_json_from_item(item, json_dst)
+                    return True
+                except Exception as exc:
+                    if attempt == 3:
+                        print(f"[setup_stage1] Failed {wav_fn}: {exc}", flush=True)
+                        return False
+                    time.sleep(2.0 * (attempt + 1))
+            return False
+
+        ok_count = 0
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for idx, ok in enumerate(pool.map(_dl_one, selected_items), 1):
+                if ok:
+                    ok_count += 1
+                if idx % 100 == 0 or idx == len(selected_items):
+                    print(f"[setup_stage1] GTSinger {ok_count}/{idx} downloaded ({time.perf_counter()-t0:.1f}s)", flush=True)
+                if idx % 400 == 0:
+                    vol.commit()
+        existing_gts = [p for p in gts_dir.rglob("*.wav") if p.with_suffix(".json").is_file()]
+        print(f"[setup_stage1] GTSinger ready: {len(existing_gts)} paired WAV+JSON phrases.", flush=True)
     vol.commit()
 
     # 2. Ensure GuitarSet (Zenodo 3371780: mono-mic WAVs + JAMS note_midi annotations)
