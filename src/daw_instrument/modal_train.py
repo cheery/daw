@@ -181,6 +181,318 @@ def setup_assets(urmp_url: str = "", skip_urmp: bool = False) -> dict[str, Any]:
 @app.function(
     image=image,
     volumes={VOL_MOUNT: vol},
+    cpu=4,
+    memory=16384,
+    timeout=3600,
+)
+def setup_stage1(skip_guitarset: bool = False) -> dict[str, Any]:
+    """Download Stage 1 datasets (GTSinger European studio vocals + GuitarSet acoustic guitar) onto Modal Volume."""
+    import zipfile
+    from huggingface_hub import snapshot_download
+
+    # 1. Ensure GTSinger (English, German, Italian, Spanish — Vibrato & Breathy include Control_Group natural singing)
+    gts_dir = Path(VOL_MOUNT) / "gtsinger"
+    gts_dir.mkdir(parents=True, exist_ok=True)
+    existing_gts = list(gts_dir.rglob("*.wav"))
+    if len(existing_gts) >= 500:
+        print(f"[setup_stage1] GTSinger already present ({len(existing_gts)} WAVs), skipping download.", flush=True)
+    else:
+        patterns: list[str] = []
+        for lang in ("English", "German", "Italian", "Spanish"):
+            for tech in ("Vibrato", "Breathy"):
+                patterns.append(f"{lang}/*/{tech}/**/*.wav")
+                patterns.append(f"{lang}/*/{tech}/**/*.json")
+        print(f"[setup_stage1] Downloading GTSinger (EN/DE/IT/ES Vibrato+Breathy) to {gts_dir}...", flush=True)
+        snapshot_download(
+            repo_id="GTSinger/GTSinger",
+            repo_type="dataset",
+            local_dir=str(gts_dir),
+            allow_patterns=patterns,
+        )
+        existing_gts = list(gts_dir.rglob("*.wav"))
+        print(f"[setup_stage1] Downloaded {len(existing_gts)} GTSinger vocal WAVs.", flush=True)
+    vol.commit()
+
+    # 2. Ensure GuitarSet (Zenodo 3371780: mono-mic WAVs + JAMS note_midi annotations)
+    gset_dir = Path(VOL_MOUNT) / "guitarset"
+    gset_dir.mkdir(parents=True, exist_ok=True)
+    existing_gset = list(gset_dir.rglob("*.jams"))
+    gset_wavs = list(gset_dir.rglob("*.wav"))
+    if skip_guitarset:
+        print("[setup_stage1] Skipping GuitarSet as requested.", flush=True)
+    elif len(existing_gset) >= 100 and len(gset_wavs) >= 100:
+        print(f"[setup_stage1] GuitarSet already present ({len(gset_wavs)} WAVs, {len(existing_gset)} JAMS).", flush=True)
+    else:
+        zenodo_files = [
+            ("annotation.zip", "https://zenodo.org/records/3371780/files/annotation.zip?download=1", gset_dir / "annotation"),
+            ("audio_mono-mic.zip", "https://zenodo.org/records/3371780/files/audio_mono-mic.zip?download=1", gset_dir / "audio_mono-mic"),
+        ]
+        for fname, url, dst in zenodo_files:
+            dst.mkdir(parents=True, exist_ok=True)
+            zpath = gset_dir / fname
+            try:
+                print(f"[setup_stage1] Downloading GuitarSet {fname} from Zenodo...", flush=True)
+                req = urllib.request.Request(url, headers={"User-Agent": "daw-instrument/0.2"})
+                with urllib.request.urlopen(req, timeout=1200) as resp, zpath.open("wb") as out_f:
+                    shutil.copyfileobj(resp, out_f, length=1024 * 1024)
+                print(f"[setup_stage1] Extracting {fname} ({zpath.stat().st_size / (1024*1024):.1f} MB)...", flush=True)
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    zf.extractall(dst)
+                zpath.unlink(missing_ok=True)
+            except Exception as exc:
+                print(f"[setup_stage1] WARNING: GuitarSet {fname} download failed ({exc}); continuing without it.", flush=True)
+                zpath.unlink(missing_ok=True)
+        existing_gset = list(gset_dir.rglob("*.jams"))
+        gset_wavs = list(gset_dir.rglob("*.wav"))
+        print(f"[setup_stage1] GuitarSet ready: {len(gset_wavs)} WAVs, {len(existing_gset)} JAMS.", flush=True)
+
+    vol.commit()
+    return {
+        "gtsinger_wavs": len(existing_gts),
+        "guitarset_wavs": len(gset_wavs),
+        "guitarset_jams": len(existing_gset),
+    }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=5400,
+)
+def preprocess_stage1(
+    run_name: str = "stage1_super",
+    max_pairs_per_singer: int = 200,
+    max_guitar_train: int = 900,
+    f0_guide_fraction: float = 0.45,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Precompute Stage 1 (GTSinger vocals + GuitarSet guitar) tensors and merge with cached Stage 0 URMP tensors."""
+    import numpy as np
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.training.dataset_builder_modules.preprocess_context import build_context_latents
+    from acestep.training.dataset_builder_modules.preprocess_encoder import run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_lyrics import encode_lyrics
+    from acestep.training.dataset_builder_modules.preprocess_text import encode_text
+    from daw_instrument.dataset import (
+        build_disjoint_pairs,
+        discover_gtsinger_pairs,
+        discover_guitarset_stems,
+        load_pairs_jsonl,
+        render_pair_audio,
+        save_pairs_jsonl,
+    )
+
+    out_root = Path(VOL_MOUNT) / "tensors" / run_name
+    train_dir = out_root / "train"
+    val_dir = out_root / "val"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    val_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load cached Stage 0 URMP tensors (instant reuse — 1,682 train + 177 val!)
+    urmp_cache_path = Path(VOL_MOUNT) / "tensors" / "stage0" / "packed_cache.pt"
+    urmp_train_tensors: list[dict[str, Any]] = []
+    urmp_val_tensors: list[dict[str, Any]] = []
+    urmp_train_pairs: list[Any] = []
+    urmp_val_pairs: list[Any] = []
+    if urmp_cache_path.is_file():
+        print(f"[preprocess_stage1] Loading reusable Stage 0 URMP cache from {urmp_cache_path}...", flush=True)
+        u_cached = torch.load(urmp_cache_path, map_location="cpu", weights_only=False)
+        urmp_train_tensors = list(u_cached["train"])
+        urmp_val_tensors = list(u_cached["val"])
+        if (Path(VOL_MOUNT) / "tensors" / "stage0" / "pairs_train.jsonl").is_file():
+            urmp_train_pairs = load_pairs_jsonl(Path(VOL_MOUNT) / "tensors" / "stage0" / "pairs_train.jsonl")
+        if (Path(VOL_MOUNT) / "tensors" / "stage0" / "pairs_val.jsonl").is_file():
+            urmp_val_pairs = load_pairs_jsonl(Path(VOL_MOUNT) / "tensors" / "stage0" / "pairs_val.jsonl")
+        print(f"[preprocess_stage1] Reusing {len(urmp_train_tensors)} URMP train + {len(urmp_val_tensors)} val tensors!", flush=True)
+    else:
+        print("[preprocess_stage1] WARNING: Stage 0 packed_cache.pt not found; proceeding without URMP.", flush=True)
+
+    # 2. Discover GTSinger vocal pairs (real studio singing + real lyrics + MIDI & F0 guides)
+    gts_dir = Path(VOL_MOUNT) / "gtsinger"
+    gts_tr, gts_va = discover_gtsinger_pairs(
+        gts_dir,
+        languages=("English", "German", "Italian", "Spanish"),
+        max_pairs_per_singer=max_pairs_per_singer,
+        f0_guide_fraction=f0_guide_fraction,
+        seed=seed,
+    )
+    print(f"[preprocess_stage1] Discovered GTSinger: {len(gts_tr)} train + {len(gts_va)} val vocal pairs.", flush=True)
+
+    # 3. Discover GuitarSet acoustic guitar pairs
+    gset_dir = Path(VOL_MOUNT) / "guitarset"
+    gset_stems = discover_guitarset_stems(gset_dir) if gset_dir.is_dir() else []
+    gset_tr, gset_va = ([], [])
+    if gset_stems:
+        gset_tr, gset_va = build_disjoint_pairs(
+            gset_stems,
+            window_sec=16.0,
+            hop_sec=10.0,
+            ref_sec=8.0,
+            val_fraction=0.12,
+            seed=seed,
+        )
+        rng = random.Random(seed)
+        if len(gset_tr) > max_guitar_train:
+            rng.shuffle(gset_tr)
+            gset_tr = gset_tr[:max_guitar_train]
+        max_g_val = max(32, int(round(max_guitar_train * 0.12)))
+        if len(gset_va) > max_g_val:
+            rng.shuffle(gset_va)
+            gset_va = gset_va[:max_g_val]
+    print(f"[preprocess_stage1] Discovered GuitarSet: {len(gset_tr)} train + {len(gset_va)} val guitar pairs.", flush=True)
+
+    new_train_pairs = gts_tr + gset_tr
+    new_val_pairs = gts_va + gset_va
+    if not new_train_pairs:
+        raise RuntimeError("No Stage 1 pairs found in /vol/gtsinger or /vol/guitarset. Run --stage setup_stage1 first.")
+
+    save_pairs_jsonl(urmp_train_pairs + new_train_pairs, out_root / "pairs_train.jsonl")
+    save_pairs_jsonl(urmp_val_pairs + new_val_pairs, out_root / "pairs_val.jsonl")
+
+    # Symlink /vol/checkpoints into ACESTEP_ROOT/checkpoints
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path="acestep-v15-base",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step init failed: {msg}")
+
+    device = dit.device
+    dtype = dit.dtype
+    model = dit.model
+    vae = dit.vae
+    text_encoder = dit.text_encoder
+    text_tokenizer = dit.text_tokenizer
+    silence_latent = dit.silence_latent.to(device=device, dtype=dtype)
+
+    def _vae_encode_stereo(arr_f32: np.ndarray) -> torch.Tensor:
+        wav = torch.from_numpy(arr_f32.T).unsqueeze(0).to(device=device, dtype=vae.dtype)
+        with torch.no_grad():
+            lat = dit.tiled_encode(wav, offload_latent_to_cpu=False)
+        if lat.shape[1] == 64 and lat.shape[2] != 64:
+            lat = lat.transpose(1, 2)
+        return lat.to(device=device, dtype=dtype)
+
+    def _format_prompt(instruction: str, caption: str, dur_sec: float) -> str:
+        return (
+            f"# Instruction\n{instruction}\n\n"
+            f"# Caption\n{caption}\n\n"
+            f"# Metas\n- duration: {int(round(dur_sec))} seconds\n<|endoftext|>"
+        )
+
+    def _encode_split(pairs: list[Any], split_dir: Path, label: str) -> list[dict[str, Any]]:
+        tensors: list[dict[str, Any]] = []
+        t_start = time.perf_counter()
+        for idx, pair in enumerate(pairs):
+            out_pt = split_dir / f"{pair.pair_id}.pt"
+            if out_pt.is_file():
+                tensors.append(torch.load(out_pt, map_location="cpu", weights_only=False))
+                continue
+
+            target_arr, guide_arr, ref_arr = render_pair_audio(pair, sample_rate=48000)
+            dur_sec = len(target_arr) / 48000.0
+            if dur_sec < 1.5:
+                continue
+
+            target_lat = _vae_encode_stereo(target_arr)
+            guide_lat = _vae_encode_stereo(guide_arr)
+            T = min(target_lat.shape[1], guide_lat.shape[1])
+            target_lat = target_lat[:, :T, :]
+            guide_lat = guide_lat[:, :T, :]
+
+            ref_lat = None
+            ref_order = None
+            if ref_arr is not None and len(ref_arr) >= 48000:
+                ref_lat = _vae_encode_stereo(ref_arr)
+                ref_order = torch.zeros(1, device=device, dtype=torch.long)
+
+            text_prompt = _format_prompt(pair.instruction, pair.caption, dur_sec)
+            lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+            with torch.no_grad():
+                text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                enc_hs, enc_mask = run_encoder(
+                    model,
+                    text_hidden_states=text_hs,
+                    text_attention_mask=text_mask,
+                    lyric_hidden_states=lyr_hs,
+                    lyric_attention_mask=lyr_mask,
+                    device=device,
+                    dtype=dtype,
+                    refer_audio_hidden_states_packed=ref_lat,
+                    refer_audio_order_mask=ref_order,
+                )
+                ctx_lat = build_context_latents(
+                    silence_latent,
+                    T,
+                    device,
+                    dtype,
+                    src_latents=guide_lat,
+                )
+
+            item = {
+                "pair_id": pair.pair_id,
+                "instrument_code": pair.instrument_code,
+                "modality": pair.modality,
+                "guide_mode": getattr(pair, "guide_mode", "midi"),
+                "target_latents": target_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                "attention_mask": torch.ones(T, dtype=torch.bool),
+                "encoder_hidden_states": enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
+                "encoder_attention_mask": enc_mask.squeeze(0).cpu(),
+            }
+            torch.save(item, out_pt)
+            tensors.append(item)
+            if (idx + 1) % 50 == 0 or idx + 1 == len(pairs):
+                dt = time.perf_counter() - t_start
+                print(f"[preprocess_stage1:{label}] {idx + 1}/{len(pairs)} ({dt:.1f}s)", flush=True)
+            if (idx + 1) % 400 == 0:
+                vol.commit()
+        return tensors
+
+    new_tr_tensors = _encode_split(new_train_pairs, train_dir, "train")
+    new_va_tensors = _encode_split(new_val_pairs, val_dir, "val")
+
+    all_train = urmp_train_tensors + new_tr_tensors
+    all_val = urmp_val_tensors + new_va_tensors
+    packed_path = out_root / "packed_cache.pt"
+    print(
+        f"[preprocess_stage1] Packing combined cache -> {packed_path} "
+        f"(train={len(all_train)}: urmp={len(urmp_train_tensors)}, new={len(new_tr_tensors)}; "
+        f"val={len(all_val)})...",
+        flush=True,
+    )
+    torch.save({"train": all_train, "val": all_val}, packed_path)
+    vol.commit()
+    return {
+        "run_name": run_name,
+        "urmp_train": len(urmp_train_tensors),
+        "gtsinger_train": len(gts_tr),
+        "guitarset_train": len(gset_tr),
+        "total_train": len(all_train),
+        "total_val": len(all_val),
+        "packed_cache": str(packed_path),
+    }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
     gpu="A100-40GB",
     memory=32768,
     timeout=3600,
@@ -377,9 +689,9 @@ def _render_eval_grid(
     dit: Any,
     eval_dir: Path,
     epoch_tag: str,
-    val_refs: dict[str, tuple[str, str]],
+    val_refs: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Render the same unseen 16s melody across multiple target instruments and compute F0 pitch fidelity."""
+    """Render the same unseen 16s melody across target instruments & vocals and compute F0 pitch fidelity."""
     import numpy as np
     import soundfile as sf
     from acestep.inference import GenerationConfig, GenerationParams, generate_music
@@ -396,7 +708,14 @@ def _render_eval_grid(
     f0_guide, _ = extract_f0_rms(guide_audio, 48000)
     metrics: dict[str, Any] = {}
 
-    for inst_code, (ref_wav_path, caption) in val_refs.items():
+    for inst_code, spec in val_refs.items():
+        ref_wav_path = spec.get("ref_wav")
+        caption = str(spec["caption"])
+        lyrics = str(spec.get("lyrics", "[Instrumental]"))
+        vocal_language = str(spec.get("vocal_language", "unknown"))
+        instrumental = bool(spec.get("instrumental", lyrics.strip().lower() == "[instrumental]"))
+        cfg_scale = float(spec.get("guidance_scale", 2.0))
+
         params = GenerationParams(
             task_type="lego",
             instruction=SUPER_INSTRUMENT_INSTRUCTION,
@@ -405,15 +724,15 @@ def _render_eval_grid(
             repainting_start=0.0,
             repainting_end=16.0,
             caption=caption,
-            lyrics="[Instrumental]",
-            instrumental=True,
-            vocal_language="unknown",
+            lyrics=lyrics,
+            instrumental=instrumental,
+            vocal_language=vocal_language,
             bpm=120,
             keyscale="A minor",
             timesignature="4",
             duration=16.0,
             inference_steps=40,
-            guidance_scale=6.0,
+            guidance_scale=cfg_scale,
             use_adg=True,
             shift=1.0,
             seed=1234,
@@ -429,15 +748,19 @@ def _render_eval_grid(
             n = min(len(f0_guide), len(f0_gen))
             both_voiced = (f0_guide[:n] > 40.0) & (f0_gen[:n] > 40.0)
             if int(np.sum(both_voiced)) >= 10:
-                cents_err = np.abs(1200.0 * np.log2(f0_gen[:n][both_voiced] / f0_guide[:n][both_voiced]))
-                # Fold octave ambiguity only in diagnostic printout; track exact raw semitone accuracy
+                raw_cents = 1200.0 * np.log2(f0_gen[:n][both_voiced] / f0_guide[:n][both_voiced])
+                cents_err = np.abs(raw_cents)
+                oct_err = np.abs(((raw_cents + 600.0) % 1200.0) - 600.0)
                 within_semi = float(np.mean(cents_err < 100.0))
+                oct_fold = float(np.mean(oct_err < 100.0))
                 med_cents = float(np.median(cents_err))
             else:
-                within_semi, med_cents = 0.0, 999.0
+                within_semi, oct_fold, med_cents = 0.0, 0.0, 999.0
             metrics[inst_code] = {
                 "file": out_flac.name,
+                "cfg": cfg_scale,
                 "within_1_semitone": round(within_semi, 3),
+                "oct_fold": round(oct_fold, 3),
                 "median_cents_err": round(med_cents, 1),
             }
             print(f"[eval:{epoch_tag}] {inst_code}: {metrics[inst_code]}", flush=True)
@@ -478,10 +801,11 @@ def train_lora(
     random.seed(seed)
 
     tensor_root = Path(VOL_MOUNT) / "tensors" / run_name
-    train_files = sorted((tensor_root / "train").glob("*.pt"))
-    val_files = sorted((tensor_root / "val").glob("*.pt"))
-    if not train_files:
-        raise RuntimeError(f"No preprocessed .pt tensors found in {tensor_root / 'train'}. Run --stage preprocess first.")
+    packed_cache = tensor_root / "packed_cache.pt"
+    train_files = sorted((tensor_root / "train").glob("*.pt")) if (tensor_root / "train").is_dir() else []
+    val_files = sorted((tensor_root / "val").glob("*.pt")) if (tensor_root / "val").is_dir() else []
+    if not packed_cache.is_file() and not train_files:
+        raise RuntimeError(f"No preprocessed tensors or packed_cache.pt found in {tensor_root}. Run preprocess first.")
 
     run_dir = Path(VOL_MOUNT) / "runs" / run_name
     eval_dir = run_dir / "eval_audio"
@@ -508,34 +832,97 @@ def train_lora(
     if not ok:
         raise RuntimeError(f"ACE-Step init failed: {msg}")
 
-    # Pick up to 4 real validation instrument reference clips for consistent ear-testing across epochs
-    val_refs: dict[str, tuple[str, str]] = {}
-    all_pairs = load_pairs_jsonl(tensor_root / "pairs_val.jsonl") + load_pairs_jsonl(tensor_root / "pairs_train.jsonl")
-    for target_inst in ("vn", "tpt", "vc", "cl", "fl", "sax"):
-        if len(val_refs) >= 4:
-            break
-        match = next((p for p in all_pairs if p.instrument_code == target_inst and p.ref_audio_path), None)
+    # Build consistent ear-test suite across epochs (instruments + English vocals + Zero-Shot Finnish vocals!)
+    val_refs: dict[str, dict[str, Any]] = {}
+    all_pairs = []
+    if (tensor_root / "pairs_val.jsonl").is_file():
+        all_pairs += load_pairs_jsonl(tensor_root / "pairs_val.jsonl")
+    if (tensor_root / "pairs_train.jsonl").is_file():
+        all_pairs += load_pairs_jsonl(tensor_root / "pairs_train.jsonl")
+
+    def _extract_ref_wav(inst_code: str, out_name: str) -> tuple[str | None, str | None]:
+        match = next((p for p in all_pairs if p.instrument_code == inst_code and p.ref_audio_path), None)
         if match is None:
-            match = next((p for p in all_pairs if p.instrument_code == target_inst), None)
-        if match is not None:
-            ref_src = match.ref_audio_path or match.target_audio_path
-            r0 = match.ref_start_sec if match.ref_audio_path else match.target_start_sec
-            r1 = match.ref_end_sec if match.ref_audio_path else min(match.target_end_sec, match.target_start_sec + 8.0)
-            arr, sr = read_audio_file(ref_src, target_sr=48000)
-            seg = arr[int(r0 * sr) : int(r1 * sr)]
-            ref_wav = eval_dir / f"ref_{target_inst}.wav"
-            sf.write(ref_wav, seg, 48000, subtype="PCM_24")
-            _, cap = URMP_INSTRUMENTS.get(target_inst, (target_inst, match.caption))
-            val_refs[target_inst] = (str(ref_wav), cap)
+            match = next((p for p in all_pairs if p.instrument_code == inst_code), None)
+        if match is None:
+            return None, None
+        ref_src = match.ref_audio_path or match.target_audio_path
+        r0 = match.ref_start_sec if match.ref_audio_path else match.target_start_sec
+        r1 = match.ref_end_sec if match.ref_audio_path else min(match.target_end_sec, match.target_start_sec + 8.0)
+        if not Path(ref_src).is_file():
+            return None, match.caption
+        arr, sr = read_audio_file(ref_src, target_sr=48000)
+        seg = arr[int(r0 * sr) : int(r1 * sr)]
+        ref_wav = eval_dir / f"ref_{out_name}.wav"
+        sf.write(ref_wav, seg, 48000, subtype="PCM_24")
+        return str(ref_wav), match.caption
+
+    has_vocals = any(p.instrument_code.startswith("voc_") for p in all_pairs)
+    has_guitar = any(p.instrument_code == "gtr_ac" for p in all_pairs)
+
+    if has_vocals or has_guitar:
+        # Stage 1 multi-family ear-test suite: Violin, Trumpet, Acoustic Guitar, English Vocals, Zero-Shot Finnish Vocals
+        for inst_code in ("vn", "tpt"):
+            rw, cap = _extract_ref_wav(inst_code, inst_code)
+            _, default_cap = URMP_INSTRUMENTS[inst_code]
+            val_refs[inst_code] = {
+                "ref_wav": rw,
+                "caption": default_cap,
+                "lyrics": "[Instrumental]",
+                "vocal_language": "unknown",
+                "instrumental": True,
+                "guidance_scale": 2.0,
+            }
+        gtr_rw, gtr_cap = _extract_ref_wav("gtr_ac", "gtr_ac")
+        val_refs["gtr_ac"] = {
+            "ref_wav": gtr_rw,
+            "caption": gtr_cap or "solo warm expressive steel-string acoustic guitar melody, fingerstyle, clean studio recording",
+            "lyrics": "[Instrumental]",
+            "vocal_language": "unknown",
+            "instrumental": True,
+            "guidance_scale": 2.0,
+        }
+        voc_rw, voc_cap = _extract_ref_wav("voc_en", "voc_en")
+        val_refs["voc_en"] = {
+            "ref_wav": voc_rw,
+            "caption": voc_cap or "solo expressive female alto pop singing voice in english, clean dry studio acapella vocals only, no instruments",
+            "lyrics": "[Verse]\nWhere the north wind meets the sea\nCome my darling homeward bound\nIn the silence hear the melody\nSoftly calling out your name",
+            "vocal_language": "en",
+            "instrumental": False,
+            "guidance_scale": 2.5,
+        }
+        # Zero-Shot Finnish Vocals (never in GTSinger — tests cross-lingual generalization!)
+        val_refs["voc_fi"] = {
+            "ref_wav": None,
+            "caption": "solo expressive female pop singing voice in finnish, clean dry studio acapella vocals only, no instruments",
+            "lyrics": "[Verse]\nOnko oikein kysyä\nmiksi minut on tehty tällaiseksi\nolen kaunis ja vahva\nja laulan tämän yön yli",
+            "vocal_language": "fi",
+            "instrumental": False,
+            "guidance_scale": 2.5,
+        }
+    else:
+        for target_inst in ("vn", "tpt", "vc", "cl", "fl", "sax"):
+            if len(val_refs) >= 4:
+                break
+            rw, cap = _extract_ref_wav(target_inst, target_inst)
+            if rw is not None:
+                _, default_cap = URMP_INSTRUMENTS.get(target_inst, (target_inst, cap or target_inst))
+                val_refs[target_inst] = {
+                    "ref_wav": rw,
+                    "caption": default_cap,
+                    "lyrics": "[Instrumental]",
+                    "vocal_language": "unknown",
+                    "instrumental": True,
+                    "guidance_scale": 2.0,
+                }
 
     print(
-        f"[train] Found {len(train_files)} train / {len(val_files)} val tensors. "
-        f"batch_size={batch_size}, grad_accum={grad_accum}. Eval instruments: {list(val_refs)}",
+        f"[train] run={run_name} batch_size={batch_size}, grad_accum={grad_accum}, rank={rank}, alpha={alpha}. "
+        f"Eval targets: {list(val_refs)}",
         flush=True,
     )
 
     # Fast parallel tensor load (and pack once into single .pt for instant future restarts)
-    packed_cache = tensor_root / "packed_cache.pt"
     t_load0 = time.perf_counter()
     if packed_cache.is_file():
         print(f"[train] Loading packed tensor cache from {packed_cache}...", flush=True)
@@ -728,19 +1115,37 @@ def main(
     stage: str = "all",
     run_name: str = "stage0",
     urmp_url: str = "",
-    epochs: int = 50,
-    lr: float = 1e-4,
+    epochs: int = 20,
+    lr: float = 1.5e-4,
     rank: int = 16,
     alpha: int = 32,
     max_pairs: int = 0,
+    max_pairs_per_singer: int = 200,
+    max_guitar_train: int = 900,
 ) -> None:
     if stage in ("setup", "all"):
-        print("==> Stage 1/3: setup_assets", flush=True)
+        print("==> Stage 0 setup_assets", flush=True)
         print(setup_assets.remote(urmp_url=urmp_url))
     if stage in ("preprocess", "all"):
-        print("==> Stage 2/3: preprocess_urmp", flush=True)
+        print("==> Stage 0 preprocess_urmp", flush=True)
         print(preprocess_urmp.remote(run_name=run_name, max_pairs=max_pairs))
-    if stage in ("train", "all"):
-        print("==> Stage 3/3: train_lora", flush=True)
-        res = train_lora.remote(run_name=run_name, epochs=epochs, lr=lr, rank=rank, alpha=alpha)
+    if stage in ("setup_stage1", "stage1"):
+        print("==> Stage 1/3: setup_stage1 (GTSinger EN/DE/IT/ES + GuitarSet)", flush=True)
+        print(setup_stage1.remote())
+    if stage in ("preprocess_stage1", "stage1"):
+        eff_run = "stage1_super" if (stage == "stage1" and run_name == "stage0") else run_name
+        print(f"==> Stage 2/3: preprocess_stage1 ({eff_run})", flush=True)
+        print(
+            preprocess_stage1.remote(
+                run_name=eff_run,
+                max_pairs_per_singer=max_pairs_per_singer,
+                max_guitar_train=max_guitar_train,
+            )
+        )
+    if stage in ("train", "all", "stage1"):
+        eff_run = "stage1_super" if (stage == "stage1" and run_name == "stage0") else run_name
+        eff_rank = 32 if (stage == "stage1" and rank == 16) else rank
+        eff_alpha = 64 if (stage == "stage1" and alpha == 32) else alpha
+        print(f"==> Stage 3/3: train_lora ({eff_run}, r={eff_rank}, a={eff_alpha}, epochs={epochs})", flush=True)
+        res = train_lora.remote(run_name=eff_run, epochs=epochs, lr=lr, rank=eff_rank, alpha=eff_alpha)
         print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))

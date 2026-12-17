@@ -18,7 +18,13 @@ import numpy as np
 from daw_core.store import read_audio_file
 
 from . import SUPER_INSTRUMENT_INSTRUCTION
-from .guide_synth import GuideNote, parse_midi_file, render_notes_to_guide
+from .guide_synth import (
+    GuideNote,
+    extract_f0_rms,
+    parse_midi_file,
+    render_f0_rms_to_guide,
+    render_notes_to_guide,
+)
 
 # Official URMP instrument codes -> human name + rich solo caption
 URMP_INSTRUMENTS: dict[str, tuple[str, str]] = {
@@ -79,6 +85,7 @@ class TrainingPair:
     instruction: str = SUPER_INSTRUMENT_INSTRUCTION
     lyrics: str = "[Instrumental]"
     vocal_language: str = "unknown"
+    guide_mode: str = "midi"  # "midi" | "f0"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -106,11 +113,78 @@ def parse_urmp_notes_txt(path: Path | str) -> list[GuideNote]:
     return notes
 
 
+def parse_gtsinger_json(path: Path | str) -> tuple[list[GuideNote], str, dict[str, str]]:
+    """Parse a GTSinger word/note alignment JSON into `(GuideNotes, lyrics_text, metadata)`."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        return [], "", {}
+
+    notes: list[GuideNote] = []
+    words: list[str] = []
+    meta: dict[str, str] = {}
+
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        for k in ("singing_method", "pace", "range", "emotion"):
+            if k not in meta and item.get(k):
+                meta[k] = str(item[k]).strip()
+
+        word = str(item.get("word", "")).strip()
+        if word and word not in {"<SP>", "<AP>", "<sp>", "<ap>", "SP", "AP"}:
+            words.append(word)
+
+        n_pitches = item.get("note") or []
+        n_starts = item.get("note_start") or []
+        n_ends = item.get("note_end") or []
+        for p, s, e in zip(n_pitches, n_starts, n_ends):
+            try:
+                pitch = int(round(float(p)))
+                t0 = float(s)
+                t1 = float(e)
+            except (TypeError, ValueError):
+                continue
+            if pitch <= 0 or pitch > 127 or t1 <= t0 + 1e-3:
+                continue
+            notes.append(GuideNote(start_sec=t0, end_sec=t1, pitch=pitch, velocity=0.82))
+
+    notes.sort(key=lambda n: (n.start_sec, n.pitch))
+    lyrics_body = " ".join(words).strip()
+    lyrics_text = f"[Verse]\n{lyrics_body}" if lyrics_body else ""
+    return notes, lyrics_text, meta
+
+
+def parse_guitarset_jams(path: Path | str) -> list[GuideNote]:
+    """Parse a GuitarSet `.jams` file (`note_midi` annotations across all 6 strings) into GuideNotes."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    notes: list[GuideNote] = []
+    for ann in raw.get("annotations", []):
+        if ann.get("namespace") != "note_midi":
+            continue
+        for obs in ann.get("data", []):
+            try:
+                t0 = float(obs["time"])
+                dur = float(obs["duration"])
+                pitch = int(round(float(obs["value"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pitch <= 0 or pitch > 127 or dur <= 1e-3:
+                continue
+            notes.append(GuideNote(start_sec=t0, end_sec=t0 + dur, pitch=pitch, velocity=0.80))
+    notes.sort(key=lambda n: (n.start_sec, n.pitch))
+    return notes
+
+
 def load_notes_any(path: Path | str) -> list[GuideNote]:
-    """Load GuideNotes from either a URMP `Notes_*.txt` file or a Standard MIDI `.mid`/`.midi` file."""
+    """Load GuideNotes from MIDI (`.mid`), GTSinger (`.json`), GuitarSet (`.jams`), or URMP (`Notes_*.txt`)."""
     p = Path(path)
-    if p.suffix.lower() in {".mid", ".midi"}:
+    suf = p.suffix.lower()
+    if suf in {".mid", ".midi"}:
         return parse_midi_file(p)
+    if suf == ".json":
+        return parse_gtsinger_json(p)[0]
+    if suf == ".jams":
+        return parse_guitarset_jams(p)
     return parse_urmp_notes_txt(p)
 
 
@@ -326,6 +400,234 @@ def build_disjoint_pairs(
     return train_pairs, val_pairs
 
 
+GTSINGER_LANG_CODES: dict[str, str] = {
+    "English": "en",
+    "German": "de",
+    "Italian": "it",
+    "Spanish": "es",
+    "French": "fr",
+    "Japanese": "ja",
+    "Korean": "ko",
+    "Chinese": "zh",
+    "Russian": "ru",
+}
+
+
+def _gtsinger_singer_caption(lang_name: str, singer_id: str, meta: dict[str, str]) -> str:
+    """Build a descriptive, consistent solo vocal timbre caption for a GTSinger singer."""
+    low = singer_id.lower()
+    if "soprano" in low:
+        voice_desc = "female soprano"
+    elif "alto" in low:
+        voice_desc = "female alto"
+    elif "tenor" in low:
+        voice_desc = "male tenor"
+    elif "bass" in low or "baritone" in low:
+        voice_desc = "male baritone bass"
+    else:
+        voice_desc = "solo"
+    method = meta.get("singing_method", "pop").lower()
+    style = "classical operatic" if "bel" in method else "expressive pop"
+    return (
+        f"solo {voice_desc} {style} singing voice in {lang_name.lower()}, "
+        "clean dry studio acapella vocals only, no instruments"
+    )
+
+
+def discover_gtsinger_pairs(
+    gtsinger_root: Path | str,
+    *,
+    languages: tuple[str, ...] = ("English", "German", "Italian", "Spanish"),
+    max_pairs_per_singer: int = 200,
+    max_dur_sec: float = 18.0,
+    min_dur_sec: float = 3.0,
+    ref_sec: float = 8.0,
+    f0_guide_fraction: float = 0.45,
+    val_fraction: float = 0.12,
+    seed: int = 42,
+    min_rms: float = 0.006,
+    min_notes: int = 3,
+    sample_rate: int = 48000,
+) -> tuple[list[TrainingPair], list[TrainingPair]]:
+    """Scan GTSinger `<Lang>/<Singer>/<Tech>/<Song>/<Group>/XXXX.{wav,json}` into disjoint solo vocal pairs."""
+    root = Path(gtsinger_root)
+    rng = random.Random(seed)
+
+    # Group valid utterance records by singer_key -> song_id -> list[rec]
+    by_singer: dict[str, dict[str, list[dict[str, Any]]]] = {}
+
+    for lang_name in languages:
+        lang_dir = root / lang_name
+        if not lang_dir.is_dir():
+            continue
+        lang_code = GTSINGER_LANG_CODES.get(lang_name, "en")
+        for json_path in sorted(lang_dir.rglob("*.json")):
+            wav_path = json_path.with_suffix(".wav")
+            if not wav_path.is_file():
+                continue
+            rel_parts = json_path.relative_to(lang_dir).parts
+            # Expected: <Singer>/<Technique>/<Song>/<Group>/<utt>.json (or <Singer>/<Song>/<utt>.json)
+            if len(rel_parts) < 2:
+                continue
+            singer_id = rel_parts[0]
+            song_id = rel_parts[2] if len(rel_parts) >= 4 else rel_parts[1]
+            notes, lyrics_text, meta = parse_gtsinger_json(json_path)
+            if len(notes) < min_notes or not lyrics_text:
+                continue
+
+            audio, sr = read_audio_file(wav_path, target_sr=sample_rate)
+            dur = float(len(audio)) / float(max(1, sr))
+            if dur < min_dur_sec:
+                continue
+            eff_end = min(dur, max_dur_sec)
+            seg = audio[: int(round(eff_end * sr))]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms < min_rms:
+                continue
+            n_in = sum(1 for n in notes if n.start_sec < eff_end)
+            if n_in < min_notes:
+                continue
+
+            singer_key = f"{lang_code}_{singer_id}"
+            by_singer.setdefault(singer_key, {}).setdefault(song_id, []).append(
+                {
+                    "lang_name": lang_name,
+                    "lang_code": lang_code,
+                    "singer_id": singer_id,
+                    "song_id": f"{singer_key}__{song_id}",
+                    "wav_path": str(wav_path.resolve()),
+                    "json_path": str(json_path.resolve()),
+                    "end_sec": round(eff_end, 3),
+                    "lyrics": lyrics_text,
+                    "caption": _gtsinger_singer_caption(lang_name, singer_id, meta),
+                }
+            )
+
+    train_pairs: list[TrainingPair] = []
+    val_pairs: list[TrainingPair] = []
+    pair_counter = 0
+
+    for singer_key in sorted(by_singer.keys()):
+        songs_map = by_singer[singer_key]
+        song_ids = sorted(songs_map.keys())
+        rng.shuffle(song_ids)
+        n_val_songs = max(1, int(round(len(song_ids) * val_fraction))) if len(song_ids) > 1 else 0
+        val_songs = set(song_ids[:n_val_songs])
+
+        split_recs: dict[str, list[dict[str, Any]]] = {"train": [], "val": []}
+        for sid in song_ids:
+            sp = "val" if sid in val_songs else "train"
+            split_recs[sp].extend(songs_map[sid])
+
+        for sp in ("train", "val"):
+            recs = split_recs[sp]
+            if not recs:
+                continue
+            rng.shuffle(recs)
+            cap_limit = max_pairs_per_singer if sp == "train" else max(8, int(round(max_pairs_per_singer * val_fraction)))
+            selected = recs[:cap_limit]
+
+            for rec in selected:
+                pair_counter += 1
+                # Strictly disjoint reference from the SAME singer in a DIFFERENT song (or different utterance)
+                other_song = [r for r in recs if r["song_id"] != rec["song_id"]]
+                other_utt = [r for r in recs if r["wav_path"] != rec["wav_path"]]
+                ref_pool = other_song or other_utt
+                ref_rec = rng.choice(ref_pool) if ref_pool else None
+
+                if sp == "val":
+                    modality = "both" if ref_rec is not None else "caption_only"
+                    guide_mode = "midi"
+                else:
+                    u = rng.random()
+                    if ref_rec is None or u < 0.30:
+                        modality = "caption_only"
+                    elif u < 0.55:
+                        modality = "ref_only"
+                    else:
+                        modality = "both"
+                    guide_mode = "f0" if rng.random() < f0_guide_fraction else "midi"
+
+                eff_ref = None if (modality == "caption_only" or ref_rec is None) else ref_rec["wav_path"]
+                eff_ref_end = min(ref_sec, ref_rec["end_sec"]) if (eff_ref and ref_rec) else 0.0
+                eff_caption = (
+                    "solo singing voice, clean dry studio acapella vocals only, no instruments"
+                    if modality == "ref_only"
+                    else rec["caption"]
+                )
+
+                inst_code = f"voc_{rec['lang_code']}"
+                pair = TrainingPair(
+                    pair_id=f"gts_{sp}_{pair_counter:05d}_{inst_code}_{guide_mode}",
+                    split=sp,
+                    piece_id=rec["song_id"],
+                    instrument_code=inst_code,
+                    instrument_name=f"{rec['lang_name'].lower()} vocals",
+                    target_audio_path=rec["wav_path"],
+                    target_start_sec=0.0,
+                    target_end_sec=rec["end_sec"],
+                    notes_path=rec["json_path"],
+                    modality=modality,
+                    caption=eff_caption,
+                    ref_audio_path=eff_ref,
+                    ref_start_sec=0.0,
+                    ref_end_sec=eff_ref_end,
+                    lyrics=rec["lyrics"],
+                    vocal_language=rec["lang_code"],
+                    guide_mode=guide_mode,
+                )
+                if sp == "val":
+                    val_pairs.append(pair)
+                else:
+                    train_pairs.append(pair)
+
+    return train_pairs, val_pairs
+
+
+def discover_guitarset_stems(guitarset_root: Path | str, *, sample_rate: int = 48000) -> list[StemEntry]:
+    """Scan an extracted GuitarSet directory (`audio_mono-mic` + `annotation` `.jams`) into StemEntries."""
+    root = Path(guitarset_root)
+    jams_by_stem: dict[str, Path] = {p.stem: p for p in root.rglob("*.jams")}
+    entries: list[StemEntry] = []
+
+    for wav_path in sorted(root.rglob("*.wav")):
+        base = wav_path.stem
+        jams_key = base[:-4] if base.endswith("_mic") else base
+        if jams_key.endswith("_hex"):
+            jams_key = jams_key[:-4]
+        jams_path = jams_by_stem.get(jams_key) or jams_by_stem.get(base)
+        if jams_path is None or not jams_path.is_file():
+            continue
+
+        audio, sr = read_audio_file(wav_path, target_sr=sample_rate)
+        dur = float(len(audio)) / float(max(1, sr))
+        if dur < 4.0:
+            continue
+
+        is_comp = "_comp" in jams_key.lower()
+        caption = (
+            "solo warm steel-string acoustic guitar rhythm chords strumming, clean studio recording, single instrument only"
+            if is_comp
+            else "solo warm expressive steel-string acoustic guitar melody, fingerstyle and picked solo, clean studio recording, single instrument only"
+        )
+        # piece_id groups recordings by song/progression so train/val split doesn't leak identical backing tracks
+        piece_parts = jams_key.split("_")
+        piece_id = f"gset_{'_'.join(piece_parts[:2])}" if len(piece_parts) >= 2 else f"gset_{jams_key}"
+        entries.append(
+            StemEntry(
+                stem_id=f"gset__{jams_key}",
+                piece_id=piece_id,
+                instrument_code="gtr_ac",
+                instrument_name="acoustic guitar",
+                caption=caption,
+                audio_path=str(wav_path.resolve()),
+                notes_path=str(jams_path.resolve()),
+                duration_sec=dur,
+            )
+        )
+    return entries
+
+
 def render_pair_audio(
     pair: TrainingPair,
     *,
@@ -338,18 +640,22 @@ def render_pair_audio(
     target_seg = full_target[i0:i1]
     dur_sec = float(len(target_seg)) / float(sample_rate)
 
-    all_notes = load_notes_any(pair.notes_path)
-    shifted = [
-        GuideNote(
-            start_sec=n.start_sec - pair.target_start_sec,
-            end_sec=n.end_sec - pair.target_start_sec,
-            pitch=n.pitch,
-            velocity=n.velocity,
-        )
-        for n in all_notes
-        if n.end_sec > pair.target_start_sec and n.start_sec < pair.target_end_sec
-    ]
-    guide_seg = render_notes_to_guide(shifted, dur_sec, sample_rate=sample_rate)
+    if pair.guide_mode == "f0":
+        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02)
+        guide_seg = render_f0_rms_to_guide(f0, rms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
+    else:
+        all_notes = load_notes_any(pair.notes_path)
+        shifted = [
+            GuideNote(
+                start_sec=n.start_sec - pair.target_start_sec,
+                end_sec=n.end_sec - pair.target_start_sec,
+                pitch=n.pitch,
+                velocity=n.velocity,
+            )
+            for n in all_notes
+            if n.end_sec > pair.target_start_sec and n.start_sec < pair.target_end_sec
+        ]
+        guide_seg = render_notes_to_guide(shifted, dur_sec, sample_rate=sample_rate)
     # Match sample lengths strictly
     n_len = min(len(target_seg), len(guide_seg))
     target_seg = target_seg[:n_len]

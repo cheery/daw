@@ -13,8 +13,13 @@ from daw_core.store import write_audio_file
 from daw_instrument.adapter import SuperInstrumentAdapter
 from daw_instrument.dataset import (
     build_disjoint_pairs,
+    discover_gtsinger_pairs,
+    discover_guitarset_stems,
     discover_urmp_stems,
+    load_notes_any,
     load_pairs_jsonl,
+    parse_gtsinger_json,
+    parse_guitarset_jams,
     parse_urmp_notes_txt,
     render_pair_audio,
     save_pairs_jsonl,
@@ -146,3 +151,93 @@ def test_super_instrument_adapter_guide_only_in_daw_core(tmp_path):
     audio = proj.assemble_track_audio(proj.data.get_track("violin"), 1, 3)
     assert audio.shape == (48000 * 4, 2)
     assert float(np.max(np.abs(audio))) > 0.1
+
+
+def test_gtsinger_json_and_disjoint_vocal_pairs(tmp_path):
+    import json
+
+    sr = 48000
+    dur = 5.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+
+    # Create 3 songs for 1 English Alto singer
+    for s_idx, song in enumerate(["SongA", "SongB", "SongC"]):
+        udir = tmp_path / "English" / "EN-Alto-1" / "Vibrato" / song / "Control_Group"
+        udir.mkdir(parents=True)
+        for u_idx in range(2):
+            wav_p = udir / f"{u_idx:04d}.wav"
+            json_p = udir / f"{u_idx:04d}.json"
+            hz = midi_pitch_to_hz(64 + s_idx + u_idx)
+            sig = (0.25 * np.sin(2.0 * np.pi * hz * t)).astype(np.float32)
+            write_audio_file(wav_p, np.stack([sig, sig], axis=-1), sr)
+            data = [
+                {"word": "<AP>", "note": [0], "note_start": [0.0], "note_end": [0.2], "singing_method": "pop"},
+                {"word": "north", "note": [64 + s_idx, 67 + s_idx], "note_start": [0.2, 1.0], "note_end": [1.0, 2.0], "singing_method": "pop"},
+                {"word": "wind", "note": [69 + s_idx], "note_start": [2.0], "note_end": [3.5], "singing_method": "pop"},
+                {"word": "sea", "note": [67 + s_idx], "note_start": [3.5], "note_end": [4.8], "singing_method": "pop"},
+            ]
+            json_p.write_text(json.dumps(data), encoding="utf-8")
+
+    notes, lyrics, meta = parse_gtsinger_json(
+        tmp_path / "English" / "EN-Alto-1" / "Vibrato" / "SongA" / "Control_Group" / "0000.json"
+    )
+    assert len(notes) == 4
+    assert lyrics == "[Verse]\nnorth wind sea"
+    assert meta["singing_method"] == "pop"
+    assert len(load_notes_any(tmp_path / "English" / "EN-Alto-1" / "Vibrato" / "SongA" / "Control_Group" / "0000.json")) == 4
+
+    tr, va = discover_gtsinger_pairs(tmp_path, languages=("English",), max_pairs_per_singer=50, f0_guide_fraction=0.5, seed=11)
+    assert len(tr) > 0 and len(va) > 0
+    # Zero song leakage between train and val
+    assert {p.piece_id for p in tr}.isdisjoint({p.piece_id for p in va})
+    assert all(p.vocal_language == "en" and "north wind sea" in p.lyrics for p in tr + va)
+    assert any(p.guide_mode == "f0" for p in tr) and any(p.guide_mode == "midi" for p in tr)
+
+    # Verify both MIDI and F0 guide synthesis work cleanly
+    for mode in ("midi", "f0"):
+        sample = next(p for p in tr if p.guide_mode == mode)
+        tgt, guide, ref = render_pair_audio(sample, sample_rate=48000)
+        assert tgt.shape == guide.shape and len(tgt) == 48000 * 5
+        if sample.ref_audio_path is not None:
+            assert Path(sample.ref_audio_path).resolve() != Path(sample.target_audio_path).resolve()
+            assert ref is not None and len(ref) > 0
+
+
+def test_guitarset_jams_and_discovery(tmp_path):
+    import json
+
+    sr = 48000
+    dur = 12.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+    aud_dir = tmp_path / "audio_mono-mic"
+    ann_dir = tmp_path / "annotation"
+    aud_dir.mkdir()
+    ann_dir.mkdir()
+
+    for idx, stem_name in enumerate(["00_BN1-129-Eb_solo", "01_SS1-100-C#_comp", "02_Funk1-114-Ab_solo", "03_Rock1-130-A_comp"]):
+        wav_p = aud_dir / f"{stem_name}_mic.wav"
+        jams_p = ann_dir / f"{stem_name}.jams"
+        hz = midi_pitch_to_hz(55 + idx * 2)
+        sig = (0.25 * np.sin(2.0 * np.pi * hz * t)).astype(np.float32)
+        write_audio_file(wav_p, np.stack([sig, sig], axis=-1), sr)
+        jams_obj = {
+            "annotations": [
+                {
+                    "namespace": "note_midi",
+                    "data": [
+                        {"time": float(s), "duration": 0.8, "value": float(55 + idx * 2 + (s % 3))}
+                        for s in range(0, 11)
+                    ],
+                }
+            ]
+        }
+        jams_p.write_text(json.dumps(jams_obj), encoding="utf-8")
+
+    parsed = parse_guitarset_jams(ann_dir / "00_BN1-129-Eb_solo.jams")
+    assert len(parsed) == 11
+    stems = discover_guitarset_stems(tmp_path)
+    assert len(stems) == 4
+    assert all(s.instrument_code == "gtr_ac" for s in stems)
+    tr, va = build_disjoint_pairs(stems, window_sec=10.0, hop_sec=5.0, ref_sec=6.0, val_fraction=0.25, seed=3)
+    assert len(tr) > 0 and len(va) > 0
+    assert {p.piece_id for p in tr}.isdisjoint({p.piece_id for p in va})
