@@ -29,8 +29,26 @@ PYTHONPATH=src python3 -m daw_cli.main bounce demo.daw --stems
 ### Running the MCP server
 
 ```bash
-PYTHONPATH=src python3 -m daw_mcp.server --project /path/to/demo.daw
+PYTHONPATH=src python3 -m daw_mcp.server --project /path/to/demo.daw --init-if-missing
 ```
+
+MCP client configuration example:
+
+```json
+{
+  "mcpServers": {
+    "daw": {
+      "command": "python3",
+      "args": ["-m", "daw_mcp.server", "--project", "/path/to/my-song.daw", "--init-if-missing"],
+      "env": {
+        "PYTHONPATH": "/home/henri/daw/src"
+      }
+    }
+  }
+}
+```
+
+Exposed MCP tools include `project_status`, `add_track`, `set_sections`, `set_track_mix`, `ingest_seed`, `extrapolate`, `explode_mix`, `set_pin`, `unpin`, `edit_chords`, `edit_symbolic`, `plan_region`, `edit_abc`, `render_region`, `inpaint_region`, `lock_timbre`, `select_take`, `bounce_mix`, and `export_abc`, plus resources `daw://project/overview`, `daw://project/chords`, `daw://project/takes`, `daw://track/<id>/symbolic`, and `daw://track/<id>/abc`.
 
 ### Using the YuE2 adapter (isolated worker)
 

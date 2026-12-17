@@ -50,14 +50,16 @@ Executed the full 16-bar loop via [scripts/run_phase1_vertical_slice.py](./scrip
    - **Test B**: Edit 2 bars of vocal lyrics → `inpaint_region(..., lock_timbre=True)` → beat-aligned equal-power splice.
 5. [x] Verified bit-identical pinned seed & untouched bars (also fixed 24-bit PCM `8388607 -> 8388608` 1-LSB FLAC roundtrip drift in `daw_core/store.py`), clean seams (`seam_jump <= 0.001`), exact grid lock (`1,920,000` samples), timbre continuity (`envelope_cosine: 0.9502`), and clean single-GPU VRAM handoff.
 
-### 5. Live Human + LLM Co-Editing via MCP
-- [ ] Register `daw-mcp` in your MCP client configuration:
+### 5. Live Human + LLM Co-Editing via MCP ✅
+- [x] Expose all Phase 1 & co-editing tools/resources in `src/daw_mcp/server.py`: `ingest_seed`, `extrapolate`, `explode_mix`, `plan_region`, `edit_abc`, `inpaint_region`, `lock_timbre`, `set_sections`, `set_track_mix`, `select_take`, plus `daw://project/takes` and `daw://track/<id>/abc` resources and `--init-if-missing`.
+- [x] Test a real live stdio JSON-RPC 2.0 bounded co-editing session (`tests/test_mcp_coediting.py`): pins seed lick + drums, blocks pinned mutations with `PinnedRegionError`, reharmonizes bars 9–16, renders two A/B takes, switches takes non-destructively via `select_take`, and verifies bit-identical pinned & untouched audio.
+- [ ] *(Optional — host MCP client setup)* Register `daw-mcp` in your MCP client configuration when you want to drive a project directly from chat:
   ```json
   {
     "mcpServers": {
       "daw": {
         "command": "python3",
-        "args": ["-m", "daw_mcp.server", "--project", "/path/to/my-song.daw"],
+        "args": ["-m", "daw_mcp.server", "--project", "/path/to/my-song.daw", "--init-if-missing"],
         "env": {
           "PYTHONPATH": "/home/henri/daw/src"
         }
@@ -65,8 +67,6 @@ Executed the full 16-bar loop via [scripts/run_phase1_vertical_slice.py](./scrip
     }
   }
   ```
-- [ ] Expose new tools in `src/daw_mcp/server.py` as Phase 1 lands: `ingest_seed`, `extrapolate`, `explode_mix`, `inpaint_region`, and `lock_timbre`.
-- [ ] Test a real bounded co-editing session (e.g., pinning seed lick + drums while asking an LLM to reharmonize bars 9–16 and render two takes for A/B comparison).
 
 ### 6. Decoupled Interactive Clients (Phase 3)
 - [ ] **Playback / Transport Client**: Lightweight real-time audio player tracking `daw-core` clips and active takes.

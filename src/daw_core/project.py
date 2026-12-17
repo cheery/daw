@@ -186,6 +186,25 @@ class Project:
     def set_sections(self, sections: list[Section]) -> None:
         self.data.grid.sections = sorted(sections, key=lambda s: s.start_bar)
 
+    def set_track_mix(
+        self,
+        track_id: str,
+        *,
+        gain_db: float | None = None,
+        pan: float | None = None,
+        mute: bool | None = None,
+        solo: bool | None = None,
+    ) -> TrackMix:
+        track = self.data.get_track(track_id)
+        new_mix = TrackMix(
+            gain_db=track.mix.gain_db if gain_db is None else float(gain_db),
+            pan=track.mix.pan if pan is None else float(pan),
+            mute=track.mix.mute if mute is None else bool(mute),
+            solo=track.mix.solo if solo is None else bool(solo),
+        )
+        track.mix = new_mix
+        return new_mix
+
     def set_pin(
         self,
         track_id: str,
@@ -341,6 +360,54 @@ class Project:
         if pin:
             self.set_pin(track_id, start_bar, end_bar, lock_audio=True, lock_symbolic=False)
         return clip
+
+    def extrapolate(
+        self,
+        *,
+        start_bar: int = 1,
+        end_bar: int = 17,
+        track_id: str = "draft_mix",
+        name: str = "Draft Mix",
+        role: str = "other",
+        adapter: str = "yue2",
+        style: str | None = None,
+        lyrics: str | None = None,
+        params: dict[str, Any] | None = None,
+        seed: int | None = None,
+        plan_only: bool = False,
+        context_bars: int = 2,
+    ) -> dict[str, Any]:
+        """Extrapolate a full arrangement draft across [start_bar, end_bar) via a Generator/Planner."""
+        if not any(t.id == track_id for t in self.data.tracks):
+            self.add_track(track_id, name, role=role, adapter=adapter)
+
+        merged_params = dict(params or {})
+        if style is not None:
+            merged_params["style"] = style
+        if lyrics is not None:
+            merged_params["lyrics"] = lyrics
+
+        if plan_only:
+            plan_res = self.plan_region(
+                track_id,
+                start_bar,
+                end_bar,
+                adapter=adapter,
+                params=merged_params or None,
+                seed=seed,
+            )
+            return {"mode": "plan", "track_id": track_id, "bars": [start_bar, end_bar], "plan": plan_res}
+
+        take = self.render_region(
+            track_id,
+            start_bar,
+            end_bar,
+            adapter=adapter,
+            params=merged_params or None,
+            seed=seed,
+            context_bars=context_bars,
+        )
+        return {"mode": "render", "track_id": track_id, "bars": [start_bar, end_bar], "take": take.to_dict()}
 
     # ── Mix Explosion (Separate -> Beat-Warp -> Transcribe -> Anchors) ─
 
@@ -1250,6 +1317,7 @@ class Project:
                             "id": c.id,
                             "bars": [c.start_bar, c.end_bar],
                             "active_take_id": c.active_take_id,
+                            "takes": list(c.takes),
                             "takes_count": len(c.takes),
                             "stale": c.stale,
                             "stale_reasons": c.stale_reasons,

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from daw_adapters import default_registry
-from daw_core import ChordEvent, LyricEvent, NoteEvent, Project
+from daw_core import AnalyzeRequest, ChordEvent, LyricEvent, NoteEvent, Project, Section, WorkerError
 from daw_core.graph import load_abc_score, load_symbolic_lane
 from daw_core.schema import DawError
 
@@ -33,6 +33,83 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "name": {"type": "string"},
                 "role": {"type": "string", "default": "other"},
                 "adapter": {"type": "string", "default": "builtin_synth"},
+            },
+        },
+    },
+    {
+        "name": "set_sections",
+        "description": "Define song sections on the master grid (e.g., Intro, Verse, Chorus).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["sections"],
+            "properties": {
+                "sections": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "start_bar", "end_bar"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "start_bar": {"type": "integer", "minimum": 1},
+                            "end_bar": {"type": "integer", "minimum": 2},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "set_track_mix",
+        "description": "Update non-destructive mix parameters (gain_db, pan, mute, solo) on a track.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["track_id"],
+            "properties": {
+                "track_id": {"type": "string"},
+                "gain_db": {"type": "number"},
+                "pan": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                "mute": {"type": "boolean"},
+                "solo": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "ingest_seed",
+        "description": "Ingest a recorded audio lick/sample onto the beat grid, attach as audio_anchor identity, optionally transcribe, and pin.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["audio_path"],
+            "properties": {
+                "audio_path": {"type": "string"},
+                "track_id": {"type": "string", "default": "seed"},
+                "name": {"type": "string", "default": "Seed"},
+                "role": {"type": "string", "default": "guitar"},
+                "start_bar": {"type": "integer", "minimum": 1, "default": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+                "pin": {"type": "boolean", "default": True},
+                "prompt": {"type": "string", "default": ""},
+                "transcribe": {"type": "boolean", "default": False},
+                "transcriber_params": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "extrapolate",
+        "description": "Extrapolate a full draft arrangement across [start_bar, end_bar) (e.g., via YuE2) as either a symbolic plan or rendered audio.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start_bar": {"type": "integer", "minimum": 1, "default": 1},
+                "end_bar": {"type": "integer", "minimum": 2, "default": 17},
+                "track_id": {"type": "string", "default": "draft_mix"},
+                "name": {"type": "string", "default": "Draft Mix"},
+                "role": {"type": "string", "default": "other"},
+                "adapter": {"type": "string", "default": "yue2"},
+                "style": {"type": "string"},
+                "lyrics": {"type": "string"},
+                "seed": {"type": "integer"},
+                "plan_only": {"type": "boolean", "default": False},
+                "params": {"type": "object"},
             },
         },
     },
@@ -296,6 +373,12 @@ class DawMCPServer:
                 "mimeType": "application/json",
                 "description": "Master chord progression by tick and bar/beat.",
             },
+            {
+                "uri": "daw://project/takes",
+                "name": "Project Takes",
+                "mimeType": "application/json",
+                "description": "All immutable takes with adapters, seeds, parent lineage, and audio metrics for A/B comparison.",
+            },
         ]
         for track in self.project.data.tracks:
             resources.append(
@@ -326,6 +409,9 @@ class DawMCPServer:
                 bar, beat = self.project.beat_grid.tick_to_bar_beat(c.tick)
                 rows.append({"bar": bar, "beat": beat, "tick": c.tick, "symbol": c.symbol})
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(rows, indent=2)}]}
+        if uri == "daw://project/takes":
+            takes_dict = {tid: t.to_dict() for tid, t in self.project.data.takes.items()}
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(takes_dict, indent=2)}]}
         if uri.startswith("daw://track/") and uri.endswith("/symbolic"):
             track_id = uri[len("daw://track/") : -len("/symbolic")]
             track = self.project.data.get_track(track_id)
@@ -354,6 +440,69 @@ class DawMCPServer:
             t = p.add_track(args["track_id"], args["name"], role=args.get("role", "other"), adapter=args.get("adapter", "builtin_synth"))
             p.save()
             return t.to_dict()
+        if name == "set_sections":
+            secs = [Section(str(s["name"]), int(s["start_bar"]), int(s["end_bar"])) for s in args["sections"]]
+            p.set_sections(secs)
+            p.save()
+            return {"sections": [s.to_dict() for s in p.data.grid.sections]}
+        if name == "set_track_mix":
+            mix = p.set_track_mix(
+                args["track_id"],
+                gain_db=args.get("gain_db"),
+                pan=args.get("pan"),
+                mute=args.get("mute"),
+                solo=args.get("solo"),
+            )
+            p.save()
+            return {"track_id": args["track_id"], "mix": mix.to_dict()}
+        if name == "ingest_seed":
+            clip = p.ingest_audio_seed(
+                args["audio_path"],
+                track_id=str(args.get("track_id", "seed")),
+                name=str(args.get("name", "Seed")),
+                role=str(args.get("role", "guitar")),
+                start_bar=int(args.get("start_bar", 1)),
+                end_bar=int(args["end_bar"]) if args.get("end_bar") is not None else None,
+                pin=bool(args.get("pin", True)),
+                prompt=str(args.get("prompt", "")),
+            )
+            notes_count = 0
+            if bool(args.get("transcribe", False)):
+                trans = p.registry.get_analyzer("transcriber")
+                t_res = trans.analyze(
+                    AnalyzeRequest(
+                        audio_path=Path(args["audio_path"]),
+                        tasks=["beats", "notes"],
+                        params={
+                            **dict(args.get("transcriber_params") or {}),
+                            "beat_grid": p.beat_grid,
+                            "role": str(args.get("role", "guitar")),
+                            "tick_offset": p.beat_grid.bar_to_tick(clip.start_bar),
+                        },
+                    )
+                )
+                t0, t1 = p.beat_grid.bar_range_to_ticks(clip.start_bar, clip.end_bar)
+                sub_notes = [n for n in t_res.notes if t0 <= n.start_tick < t1]
+                p.edit_symbolic(str(args.get("track_id", "seed")), clip.start_bar, clip.end_bar, notes=sub_notes)
+                notes_count = len(sub_notes)
+            p.save()
+            return {"clip": clip.to_dict(), "notes_transcribed": notes_count}
+        if name == "extrapolate":
+            out = p.extrapolate(
+                start_bar=int(args.get("start_bar", 1)),
+                end_bar=int(args.get("end_bar", 17)),
+                track_id=str(args.get("track_id", "draft_mix")),
+                name=str(args.get("name", "Draft Mix")),
+                role=str(args.get("role", "other")),
+                adapter=str(args.get("adapter", "yue2")),
+                style=args.get("style"),
+                lyrics=args.get("lyrics"),
+                params=args.get("params"),
+                seed=args.get("seed"),
+                plan_only=bool(args.get("plan_only", False)),
+            )
+            p.save()
+            return out
         if name == "set_pin":
             pin = p.set_pin(
                 args["track_id"],
@@ -538,7 +687,7 @@ class DawMCPServer:
                         "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
                         "isError": False,
                     }
-                except (DawError, KeyError, ValueError) as exc:
+                except (DawError, FileNotFoundError, KeyError, TypeError, ValueError, WorkerError) as exc:
                     result = {
                         "content": [{"type": "text", "text": json.dumps({"error": str(exc), "type": type(exc).__name__})}],
                         "isError": True,
@@ -554,8 +703,19 @@ class DawMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
 
 
-def serve_stdio(project_path: Path) -> int:
-    proj = Project.open(project_path, registry=default_registry())
+def serve_stdio(
+    project_path: Path,
+    *,
+    init_if_missing: bool = False,
+    name: str = "Untitled",
+    bpm: float = 120.0,
+    key: str = "C",
+) -> int:
+    reg = default_registry()
+    if init_if_missing and not (project_path / "project.json").is_file():
+        proj = Project.init(project_path, name=name, bpm=bpm, key=key, registry=reg)
+    else:
+        proj = Project.open(project_path, registry=reg)
     server = DawMCPServer(proj)
     for line in sys.stdin:
         line = line.strip()
@@ -578,8 +738,18 @@ def serve_stdio(project_path: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="daw-mcp", description="MCP stdio server for a daw project")
     parser.add_argument("--project", type=Path, default=Path(os.environ.get("DAW_PROJECT", ".")))
+    parser.add_argument("--init-if-missing", action="store_true", help="Initialize a new project if project.json is absent")
+    parser.add_argument("--name", default="Untitled")
+    parser.add_argument("--bpm", type=float, default=120.0)
+    parser.add_argument("--key", default="C")
     args = parser.parse_args(argv)
-    return serve_stdio(args.project)
+    return serve_stdio(
+        args.project,
+        init_if_missing=args.init_if_missing,
+        name=args.name,
+        bpm=args.bpm,
+        key=args.key,
+    )
 
 
 if __name__ == "__main__":
