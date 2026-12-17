@@ -94,6 +94,34 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--style", default=None)
     c.add_argument("--lyrics", default=None)
     c.add_argument("--cot", choices=["full", "melody", "off"], default=None)
+    c.add_argument("--context-bars", type=int, default=2)
+    c.add_argument("--lock-timbre", action="store_true")
+    c.add_argument("--timbre-backend", default="auto", choices=["auto", "seed_vc", "rvc", "dsp"])
+
+    c = sub.add_parser("inpaint", help="Locally regenerate [start_bar, end_bar) with pre/post-roll and sibling stem context")
+    c.add_argument("project", type=Path)
+    c.add_argument("--track", required=True)
+    c.add_argument("--start-bar", type=int, required=True)
+    c.add_argument("--end-bar", type=int, required=True)
+    c.add_argument("--adapter", default="inpainter")
+    c.add_argument("--backend", default="auto", choices=["auto", "ace_step", "vampnet", "dsp"])
+    c.add_argument("--prompt", default="")
+    c.add_argument("--lyrics", default="")
+    c.add_argument("--seed", type=int, default=None)
+    c.add_argument("--context-bars", type=int, default=2)
+    c.add_argument("--crossfade-ms", type=float, default=20.0)
+    c.add_argument("--lock-timbre", action="store_true")
+    c.add_argument("--timbre-backend", default="auto", choices=["auto", "seed_vc", "rvc", "dsp"])
+
+    c = sub.add_parser("lock-timbre", help="Match timbre of [start_bar, end_bar) to the track's identity anchor")
+    c.add_argument("project", type=Path)
+    c.add_argument("--track", required=True)
+    c.add_argument("--start-bar", type=int, required=True)
+    c.add_argument("--end-bar", type=int, required=True)
+    c.add_argument("--adapter", default="timbre_locker")
+    c.add_argument("--backend", default="auto", choices=["auto", "seed_vc", "rvc", "dsp"])
+    c.add_argument("--anchor", type=Path, default=None)
+    c.add_argument("--crossfade-ms", type=float, default=20.0)
 
     c = sub.add_parser("explode", help="Split a mix into beat-aligned stems, symbolic lanes, and timbre anchors")
     c.add_argument("project", type=Path)
@@ -214,6 +242,38 @@ def main(argv: list[str] | None = None) -> int:
             adapter=args.adapter,
             params=params or None,
             seed=args.seed,
+            context_bars=args.context_bars,
+            lock_timbre=args.lock_timbre,
+            timbre_params={"backend": args.timbre_backend} if args.lock_timbre else None,
+        )
+        proj.save()
+        print(json.dumps(take.to_dict(), indent=2))
+    elif args.cmd == "inpaint":
+        take = proj.inpaint_region(
+            args.track,
+            args.start_bar,
+            args.end_bar,
+            adapter=args.adapter,
+            prompt=args.prompt,
+            lyrics=args.lyrics,
+            params={"backend": args.backend},
+            seed=args.seed,
+            context_bars=args.context_bars,
+            crossfade_ms=args.crossfade_ms,
+            lock_timbre=args.lock_timbre,
+            timbre_params={"backend": args.timbre_backend} if args.lock_timbre else None,
+        )
+        proj.save()
+        print(json.dumps(take.to_dict(), indent=2))
+    elif args.cmd == "lock-timbre":
+        take = proj.lock_timbre(
+            args.track,
+            args.start_bar,
+            args.end_bar,
+            adapter=args.adapter,
+            anchor_audio_path=args.anchor,
+            params={"backend": args.backend},
+            crossfade_ms=args.crossfade_ms,
         )
         proj.save()
         print(json.dumps(take.to_dict(), indent=2))

@@ -171,6 +171,48 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "adapter": {"type": "string"},
                 "seed": {"type": "integer"},
                 "params": {"type": "object"},
+                "context_bars": {"type": "integer", "minimum": 0, "default": 2},
+                "lock_timbre": {"type": "boolean", "default": False},
+                "timbre_params": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "inpaint_region",
+        "description": "Locally regenerate [start_bar, end_bar) with pre/post-roll and sibling stem context (optional timbre locking).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["track_id", "start_bar", "end_bar"],
+            "properties": {
+                "track_id": {"type": "string"},
+                "start_bar": {"type": "integer", "minimum": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+                "adapter": {"type": "string", "default": "inpainter"},
+                "prompt": {"type": "string", "default": ""},
+                "lyrics": {"type": "string", "default": ""},
+                "seed": {"type": "integer"},
+                "params": {"type": "object"},
+                "context_bars": {"type": "integer", "minimum": 0, "default": 2},
+                "crossfade_ms": {"type": "number", "default": 20.0},
+                "lock_timbre": {"type": "boolean", "default": False},
+                "timbre_params": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "lock_timbre",
+        "description": "Match timbre/voice identity of [start_bar, end_bar) on a track to its audio_anchor clip.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["track_id", "start_bar", "end_bar"],
+            "properties": {
+                "track_id": {"type": "string"},
+                "start_bar": {"type": "integer", "minimum": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+                "adapter": {"type": "string", "default": "timbre_locker"},
+                "anchor_audio_path": {"type": "string"},
+                "params": {"type": "object"},
+                "crossfade_ms": {"type": "number", "default": 20.0},
             },
         },
     },
@@ -396,6 +438,38 @@ class DawMCPServer:
                 adapter=args.get("adapter"),
                 params=args.get("params"),
                 seed=args.get("seed"),
+                context_bars=int(args.get("context_bars", 2)),
+                lock_timbre=bool(args.get("lock_timbre", False)),
+                timbre_params=args.get("timbre_params"),
+            )
+            p.save()
+            return take.to_dict()
+        if name == "inpaint_region":
+            take = p.inpaint_region(
+                args["track_id"],
+                int(args["start_bar"]),
+                int(args["end_bar"]),
+                adapter=str(args.get("adapter", "inpainter")),
+                prompt=str(args.get("prompt", "")),
+                lyrics=str(args.get("lyrics", "")),
+                params=args.get("params"),
+                seed=args.get("seed"),
+                context_bars=int(args.get("context_bars", 2)),
+                crossfade_ms=float(args.get("crossfade_ms", 20.0)),
+                lock_timbre=bool(args.get("lock_timbre", False)),
+                timbre_params=args.get("timbre_params"),
+            )
+            p.save()
+            return take.to_dict()
+        if name == "lock_timbre":
+            take = p.lock_timbre(
+                args["track_id"],
+                int(args["start_bar"]),
+                int(args["end_bar"]),
+                adapter=str(args.get("adapter", "timbre_locker")),
+                anchor_audio_path=args.get("anchor_audio_path"),
+                params=args.get("params"),
+                crossfade_ms=float(args.get("crossfade_ms", 20.0)),
             )
             p.save()
             return take.to_dict()

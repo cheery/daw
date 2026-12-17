@@ -34,11 +34,11 @@ PYTHONPATH=src pytest -v
 - [x] **`Project.explode_mix(...)` + CLI `explode` + MCP `explode_mix`**: Splits an extrapolated mix into beat-aligned tracks, transcribes each stem into its symbolic lane, extracts an 8–10s timbre anchor clip (`TrackIdentity(type="audio_anchor", ...)`), automatically preserves pinned seed bars untouched, and participates in `deps_hash` staleness tracking.
   > **Note for Phase 1 GPU quality**: Install `audio-separator` (or `demucs`) into `.venvs/separator` and `basic-pitch`/`librosa` (or `sheetsage`/`yourmt3`) into `.venvs/transcriber` (or set `SEPARATOR_PYTHON` / `TRANSCRIBER_PYTHON`) to switch from `backend="dsp"` to neural separation & transcription without changing any `daw` code.
 
-### 3. Build Local Edit & Identity-Locking Adapters
-- [ ] **`src/daw_adapters/sfizz.py`**: Deterministic MIDI → 48 kHz stereo FLAC renderer using `sfizz` (or `FluidSynth`) so any track can toggle to a fixed instrument bank with exact note control.
-- [ ] **Context audio wiring in `Project.render_region(...)`**: Populate `GenerateRequest.context_audio` and `InpaintRequest` with pre/post-roll audio (e.g., ±2 bars) and active sibling stems in the edit window.
-- [ ] **`workers/inpainter_worker.py` + `src/daw_adapters/inpainter.py`**: Wrap **ACE-Step** repainting (and/or **VampNet**) for localized `[start_bar, end_bar)` audio/lyric regeneration.
-- [ ] **`workers/timbre_worker.py` + `src/daw_adapters/timbre_locker.py`**: Wrap **Seed-VC** (or **RVC**) anchored to `track.identity.artifact_sha256` so locally edited/synthesized vocal phrases keep the original singer's voice.
+### 3. Build Local Edit & Identity-Locking Adapters ✅
+- [x] **`src/daw_adapters/sfizz.py`**: Deterministic MIDI (built-in SMF Type 0 encoder) → 48 kHz stereo renderer (`SfizzAdapter`) supporting `sfizz_render` (`.sfz`), `fluidsynth` (`.sf2` with GM role program mapping and auto-discovery of `/usr/share/sounds/sf2/TimGM6mb.sf2`), and optional `builtin_fallback`.
+- [x] **Context audio wiring in `Project.render_region(...)` & `Project.inpaint_region(...)`**: Materializes ±2-bar `pre_roll`, `post_roll`, `window_base`, `anchor`, and active `sibling:<id>` stems into `GenerateRequest.context_audio` and `InpaintRequest.context_stems`.
+- [x] **`workers/inpainter_worker.py` + `src/daw_adapters/inpainter.py`**: Isolated `InpainterAdapter` wrapping **ACE-Step** (`task="repaint"`) and **VampNet** via `INPAINTER_PYTHON` (plus zero-ML `backend="dsp"` for offline/CPU tests) for localized `[start_bar, end_bar)` audio/lyric regeneration.
+- [x] **`workers/timbre_worker.py` + `src/daw_adapters/timbre_locker.py`**: Isolated `TimbreLockerAdapter` wrapping **Seed-VC** and **RVC** via `TIMBRE_PYTHON` (plus zero-ML `backend="dsp"` cepstral spectral-envelope transfer) anchored to `track.identity.artifact_sha256`, wired into `Project.lock_timbre(...)`, `Project.inpaint_region(..., lock_timbre=True)`, CLI (`inpaint`, `lock-timbre`), and MCP (`inpaint_region`, `lock_timbre`).
 
 ### 4. Pass the Phase 1 "4-Bar Lick" GPU Vertical Slice
 Execute the full loop on a real recorded 4-bar lick and verify all 5 acceptance checks in [DESIGN.md](./DESIGN.md):

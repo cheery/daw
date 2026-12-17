@@ -27,7 +27,7 @@ from .graph import (
     recompute_staleness,
 )
 from .grid import BeatGrid, export_yue2_abc
-from .protocols import AdapterRegistry, AnalyzeRequest, GenerateRequest
+from .protocols import AdapterRegistry, AnalyzeRequest, GenerateRequest, InpaintRequest, TimbreRequest
 from .schema import (
     DEFAULT_PPQ,
     DEFAULT_SAMPLE_RATE,
@@ -654,6 +654,7 @@ class Project:
         params: dict[str, Any] | None = None,
         seed: int | None = None,
         abc: str | None = None,
+        context_audio: dict[str, Path] | None = None,
     ) -> GenerateRequest:
         merged_params = {**track.default_renderer.params, **(params or {})}
         t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
@@ -680,8 +681,223 @@ class Project:
             identity=track.identity,
             params=merged_params,
             seed=seed,
+            context_audio=dict(context_audio or {}),
             abc=abc,
         )
+
+    def _resolve_anchor_wav(
+        self,
+        track: Track,
+        tmp_dir: Path,
+        anchor_audio_path: Path | str | None = None,
+    ) -> Path:
+        if anchor_audio_path is not None:
+            p = Path(anchor_audio_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"Anchor audio file not found: {p}")
+            return p
+        digest = track.identity.artifact_sha256
+        if not digest:
+            raise ValueError(
+                f"Track {track.id!r} has no identity.artifact_sha256 anchor and no anchor_audio_path was provided"
+            )
+        ext = "flac" if (self.store.path_for(digest, "flac")).is_file() else "wav"
+        audio, sr = self.store.get_audio(digest, ext)
+        out = tmp_dir / f"anchor-{track.id}.wav"
+        write_audio_file(out, audio, sr)
+        return out
+
+    def _materialize_context_audio(
+        self,
+        tmp_dir: Path,
+        track: Track,
+        start_bar: int,
+        end_bar: int,
+        *,
+        context_bars: int = 2,
+        always_write_window_base: bool = False,
+    ) -> tuple[dict[str, Path], dict[str, Path], dict[str, Any]]:
+        """Write pre/post-roll, base window, anchor, and active sibling stem WAVs into `tmp_dir`."""
+        pad = max(0, int(context_bars))
+        ctx_start = max(1, start_bar - pad)
+        ctx_end = min(max(self.total_bars(), end_bar), end_bar + pad)
+        if ctx_end < end_bar:
+            ctx_end = end_bar
+
+        context_audio: dict[str, Path] = {}
+        sibling_stems: dict[str, Path] = {}
+
+        if ctx_start < start_bar and any(c.overlaps(ctx_start, start_bar) for c in track.clips):
+            pre_audio = self.assemble_track_audio(track, ctx_start, start_bar)
+            pre_path = tmp_dir / f"pre_roll-{track.id}.wav"
+            write_audio_file(pre_path, pre_audio, self.data.sample_rate)
+            context_audio["pre_roll"] = pre_path
+
+        if ctx_end > end_bar and any(c.overlaps(end_bar, ctx_end) for c in track.clips):
+            post_audio = self.assemble_track_audio(track, end_bar, ctx_end)
+            post_path = tmp_dir / f"post_roll-{track.id}.wav"
+            write_audio_file(post_path, post_audio, self.data.sample_rate)
+            context_audio["post_roll"] = post_path
+
+        if always_write_window_base or any(c.overlaps(ctx_start, ctx_end) for c in track.clips):
+            base_audio = self.assemble_track_audio(track, ctx_start, ctx_end)
+            base_path = tmp_dir / f"window_base-{track.id}.wav"
+            write_audio_file(base_path, base_audio, self.data.sample_rate)
+            context_audio["window_base"] = base_path
+
+        any_solo = any(t.mix.solo for t in self.data.tracks if t.id != track.id)
+        for other in self.data.tracks:
+            if other.id == track.id:
+                continue
+            if other.mix.mute or (any_solo and not other.mix.solo):
+                continue
+            if not any(c.overlaps(ctx_start, ctx_end) for c in other.clips):
+                continue
+            sib_audio = self.assemble_track_audio(other, ctx_start, ctx_end)
+            sib_path = tmp_dir / f"sibling-{other.id}.wav"
+            write_audio_file(sib_path, sib_audio, self.data.sample_rate)
+            sibling_stems[other.id] = sib_path
+            context_audio[f"sibling:{other.id}"] = sib_path
+
+        if track.identity.type == "audio_anchor" and track.identity.artifact_sha256:
+            try:
+                context_audio["anchor"] = self._resolve_anchor_wav(track, tmp_dir)
+            except FileNotFoundError:
+                pass
+
+        ctx_t0 = self.beat_grid.bar_to_tick(ctx_start)
+        edit_t0, edit_t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
+        ctx_t0_sec = self.beat_grid.tick_to_seconds(ctx_t0)
+        mask_start_sec = self.beat_grid.tick_to_seconds(edit_t0) - ctx_t0_sec
+        mask_end_sec = self.beat_grid.tick_to_seconds(edit_t1) - ctx_t0_sec
+
+        ctx_s0, ctx_s1 = self.beat_grid.bar_range_to_samples(ctx_start, ctx_end)
+        edit_s0, edit_s1 = self.beat_grid.bar_range_to_samples(start_bar, end_bar)
+
+        meta = {
+            "ctx_start_bar": ctx_start,
+            "ctx_end_bar": ctx_end,
+            "mask_start_sec": mask_start_sec,
+            "mask_end_sec": mask_end_sec,
+            "ctx_samples": ctx_s1 - ctx_s0,
+            "edit_offset_samples": edit_s0 - ctx_s0,
+            "edit_samples": edit_s1 - edit_s0,
+        }
+        return context_audio, sibling_stems, meta
+
+    def _run_timbre_match_on_array(
+        self,
+        audio: np.ndarray,
+        track: Track,
+        tmp_dir: Path,
+        *,
+        timbre_adapter: str = "timbre_locker",
+        anchor_audio_path: Path | str | None = None,
+        timbre_params: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        locker = self.registry.get_timbre_locker(timbre_adapter)
+        anchor_wav = self._resolve_anchor_wav(track, tmp_dir, anchor_audio_path=anchor_audio_path)
+        src_wav = tmp_dir / f"timbre-src-{track.id}.wav"
+        write_audio_file(src_wav, audio, self.data.sample_rate)
+        res = locker.match_timbre(
+            TimbreRequest(
+                source_audio_path=src_wav,
+                anchor_audio_path=anchor_wav,
+                sample_rate=self.data.sample_rate,
+                role=track.role,
+                params=dict(timbre_params or {}),
+            )
+        )
+        matched = fit_to_samples(res.audio, len(audio))
+        return matched, {"timbre_adapter": res.adapter, "timbre_params": dict(res.params)}
+
+    def _commit_region_patch(
+        self,
+        track: Track,
+        start_bar: int,
+        end_bar: int,
+        patch_audio: np.ndarray,
+        *,
+        adapter: str,
+        take_params: dict[str, Any],
+        seed: int | None,
+        crossfade_ms: float,
+    ) -> Take:
+        """Splice `patch_audio` non-destructively into an enclosing clip or create/replace an exact clip."""
+        duration_samples = self.beat_grid.bar_range_duration_samples(start_bar, end_bar)
+        patch = fit_to_samples(patch_audio, duration_samples)
+
+        enclosing = next((c for c in track.clips if c.start_bar <= start_bar and c.end_bar >= end_bar), None)
+        if enclosing is not None and (enclosing.start_bar < start_bar or enclosing.end_bar > end_bar):
+            prev_take = self.data.takes[enclosing.active_take_id]
+            base_audio, _ = self.store.get_audio(prev_take.artifact_sha256, prev_take.artifact_ext)
+            clip_s0, _ = self.beat_grid.bar_range_to_samples(enclosing.start_bar, enclosing.end_bar)
+            edit_s0, edit_s1 = self.beat_grid.bar_range_to_samples(start_bar, end_bar)
+            xf_samples = int(round((crossfade_ms / 1000.0) * self.data.sample_rate))
+            spliced = splice_region(
+                base_audio,
+                patch,
+                edit_s0 - clip_s0,
+                edit_s1 - clip_s0,
+                crossfade_samples=xf_samples,
+            )
+            digest, ext = self.store.put_audio(spliced, self.data.sample_rate)
+            deps_hash, deps_components = compute_region_deps(
+                self.data, track, enclosing.start_bar, enclosing.end_bar, self.store
+            )
+            take_id = _new_id("take")
+            take = Take(
+                id=take_id,
+                artifact_sha256=digest,
+                artifact_ext=ext,
+                adapter=adapter,
+                params={
+                    **take_params,
+                    "_spliced_bars": [start_bar, end_bar],
+                    "_crossfade_ms": crossfade_ms,
+                    "_deps_components": deps_components,
+                },
+                seed=seed,
+                deps_hash=deps_hash,
+                parent_take_id=prev_take.id,
+                created_at=_utc_now(),
+                metrics=compute_metrics(spliced, self.data.sample_rate),
+            )
+            self.data.takes[take_id] = take
+            enclosing.takes.append(take_id)
+            enclosing.active_take_id = take_id
+            enclosing.stale = False
+            enclosing.stale_reasons = []
+            return take
+
+        digest, ext = self.store.put_audio(patch, self.data.sample_rate)
+        deps_hash, deps_components = compute_region_deps(self.data, track, start_bar, end_bar, self.store)
+        existing_exact = next((c for c in track.clips if c.start_bar == start_bar and c.end_bar == end_bar), None)
+        parent_id = existing_exact.active_take_id if existing_exact else None
+        take_id = _new_id("take")
+        take = Take(
+            id=take_id,
+            artifact_sha256=digest,
+            artifact_ext=ext,
+            adapter=adapter,
+            params={**take_params, "_deps_components": deps_components},
+            seed=seed,
+            deps_hash=deps_hash,
+            parent_take_id=parent_id,
+            created_at=_utc_now(),
+            metrics=compute_metrics(patch, self.data.sample_rate),
+        )
+        self.data.takes[take_id] = take
+        if existing_exact is not None:
+            existing_exact.takes.append(take_id)
+            existing_exact.active_take_id = take_id
+            existing_exact.stale = False
+            existing_exact.stale_reasons = []
+        else:
+            clip = Clip(id=_new_id(f"clip-{track.id}"), start_bar=start_bar, end_bar=end_bar, active_take_id=take_id)
+            track.clips = [c for c in track.clips if not c.overlaps(start_bar, end_bar)] + [clip]
+            track.clips.sort(key=lambda c: c.start_bar)
+        return take
 
     def plan_region(
         self,
@@ -731,6 +947,10 @@ class Project:
         params: dict[str, Any] | None = None,
         seed: int | None = None,
         crossfade_ms: float = 20.0,
+        context_bars: int = 2,
+        lock_timbre: bool = False,
+        timbre_adapter: str = "timbre_locker",
+        timbre_params: dict[str, Any] | None = None,
     ) -> Take:
         """Render [start_bar, end_bar) on a track, preserving untouched audio outside the range."""
         track = self.data.get_track(track_id)
@@ -738,92 +958,179 @@ class Project:
 
         adapter_name = adapter or track.default_renderer.adapter
         gen = self.registry.get_generator(adapter_name)
-
         stored_abc = load_abc_score(track, self.store)
-        req = self._build_generate_request(track, start_bar, end_bar, params=params, seed=seed, abc=stored_abc)
-        duration_samples = req.duration_samples
-        res = gen.generate(req)
-        patch_audio = fit_to_samples(res.audio, duration_samples)
 
-        extra_take_params: dict[str, Any] = {}
-        rendered_abc = res.extra_artifacts.get("abc")
-        if isinstance(rendered_abc, str) and rendered_abc.strip():
-            extra_take_params["_abc_artifact"] = self.store.put_text(rendered_abc, ext="abc")
+        with tempfile.TemporaryDirectory(prefix="daw-render-") as tmpdir:
+            tmp = Path(tmpdir)
+            ctx_audio, _, _ = self._materialize_context_audio(
+                tmp, track, start_bar, end_bar, context_bars=context_bars
+            )
+            req = self._build_generate_request(
+                track,
+                start_bar,
+                end_bar,
+                params=params,
+                seed=seed,
+                abc=stored_abc,
+                context_audio=ctx_audio,
+            )
+            res = gen.generate(req)
+            patch_audio = fit_to_samples(res.audio, req.duration_samples)
 
-        # Check if [start_bar, end_bar) falls strictly inside an existing single clip -> splice non-destructively!
-        enclosing = next((c for c in track.clips if c.start_bar <= start_bar and c.end_bar >= end_bar), None)
-        if enclosing is not None and (enclosing.start_bar < start_bar or enclosing.end_bar > end_bar):
-            prev_take = self.data.takes[enclosing.active_take_id]
-            base_audio, _ = self.store.get_audio(prev_take.artifact_sha256, prev_take.artifact_ext)
-            clip_s0, _ = self.beat_grid.bar_range_to_samples(enclosing.start_bar, enclosing.end_bar)
-            edit_s0, edit_s1 = self.beat_grid.bar_range_to_samples(start_bar, end_bar)
-            xf_samples = int(round((crossfade_ms / 1000.0) * self.data.sample_rate))
-            spliced = splice_region(
-                base_audio,
-                patch_audio,
-                edit_s0 - clip_s0,
-                edit_s1 - clip_s0,
-                crossfade_samples=xf_samples,
-            )
-            digest, ext = self.store.put_audio(spliced, self.data.sample_rate)
-            deps_hash, deps_components = compute_region_deps(
-                self.data, track, enclosing.start_bar, enclosing.end_bar, self.store
-            )
-            take_id = _new_id("take")
-            take = Take(
-                id=take_id,
-                artifact_sha256=digest,
-                artifact_ext=ext,
-                adapter=res.adapter,
-                params={
-                    **res.params,
-                    **extra_take_params,
-                    "_spliced_bars": [start_bar, end_bar],
-                    "_crossfade_ms": crossfade_ms,
-                    "_deps_components": deps_components,
-                },
-                seed=res.seed,
-                deps_hash=deps_hash,
-                parent_take_id=prev_take.id,
-                created_at=_utc_now(),
-                metrics=compute_metrics(spliced, self.data.sample_rate),
-            )
-            self.data.takes[take_id] = take
-            enclosing.takes.append(take_id)
-            enclosing.active_take_id = take_id
-            enclosing.stale = False
-            enclosing.stale_reasons = []
-            return take
+            extra_take_params: dict[str, Any] = {}
+            rendered_abc = res.extra_artifacts.get("abc")
+            if isinstance(rendered_abc, str) and rendered_abc.strip():
+                extra_take_params["_abc_artifact"] = self.store.put_text(rendered_abc, ext="abc")
+            if ctx_audio:
+                extra_take_params["_context_audio_keys"] = sorted(ctx_audio.keys())
 
-        # Otherwise create or replace the clip covering [start_bar, end_bar)
-        digest, ext = self.store.put_audio(patch_audio, self.data.sample_rate)
-        deps_hash, deps_components = compute_region_deps(self.data, track, start_bar, end_bar, self.store)
-        existing_exact = next((c for c in track.clips if c.start_bar == start_bar and c.end_bar == end_bar), None)
-        parent_id = existing_exact.active_take_id if existing_exact else None
-        take_id = _new_id("take")
-        take = Take(
-            id=take_id,
-            artifact_sha256=digest,
-            artifact_ext=ext,
+            if lock_timbre:
+                patch_audio, timbre_meta = self._run_timbre_match_on_array(
+                    patch_audio,
+                    track,
+                    tmp,
+                    timbre_adapter=timbre_adapter,
+                    timbre_params=timbre_params,
+                )
+                extra_take_params["_timbre_locked"] = timbre_meta
+
+        return self._commit_region_patch(
+            track,
+            start_bar,
+            end_bar,
+            patch_audio,
             adapter=res.adapter,
-            params={**res.params, **extra_take_params, "_deps_components": deps_components},
+            take_params={**res.params, **extra_take_params},
             seed=res.seed,
-            deps_hash=deps_hash,
-            parent_take_id=parent_id,
-            created_at=_utc_now(),
-            metrics=compute_metrics(patch_audio, self.data.sample_rate),
+            crossfade_ms=crossfade_ms,
         )
-        self.data.takes[take_id] = take
-        if existing_exact is not None:
-            existing_exact.takes.append(take_id)
-            existing_exact.active_take_id = take_id
-            existing_exact.stale = False
-            existing_exact.stale_reasons = []
-        else:
-            clip = Clip(id=_new_id(f"clip-{track_id}"), start_bar=start_bar, end_bar=end_bar, active_take_id=take_id)
-            track.clips = [c for c in track.clips if not c.overlaps(start_bar, end_bar)] + [clip]
-            track.clips.sort(key=lambda c: c.start_bar)
-        return take
+
+    def inpaint_region(
+        self,
+        track_id: str,
+        start_bar: int,
+        end_bar: int,
+        *,
+        adapter: str = "inpainter",
+        prompt: str = "",
+        lyrics: str = "",
+        params: dict[str, Any] | None = None,
+        seed: int | None = None,
+        context_bars: int = 2,
+        crossfade_ms: float = 20.0,
+        lock_timbre: bool = False,
+        timbre_adapter: str = "timbre_locker",
+        timbre_params: dict[str, Any] | None = None,
+    ) -> Take:
+        """Locally regenerate [start_bar, end_bar) with pre/post-roll and sibling stem context."""
+        track = self.data.get_track(track_id)
+        check_can_mutate_audio(track, start_bar, end_bar)
+        inpainter = self.registry.get_inpainter(adapter)
+
+        t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
+        lane = load_symbolic_lane(track, self.store)
+        eff_lyrics = lyrics or " ".join(l.text for l in lane.lyrics if t0 <= l.start_tick < t1)
+        eff_prompt = prompt or track.identity.prompt or f"{track.role}, {int(round(self.data.grid.tempo_events[0].bpm))} BPM"
+
+        with tempfile.TemporaryDirectory(prefix="daw-inpaint-") as tmpdir:
+            tmp = Path(tmpdir)
+            ctx_audio, sibling_stems, meta = self._materialize_context_audio(
+                tmp,
+                track,
+                start_bar,
+                end_bar,
+                context_bars=context_bars,
+                always_write_window_base=True,
+            )
+            inpaint_req = InpaintRequest(
+                base_audio_path=ctx_audio["window_base"],
+                mask_start_sec=float(meta["mask_start_sec"]),
+                mask_end_sec=float(meta["mask_end_sec"]),
+                sample_rate=self.data.sample_rate,
+                prompt=eff_prompt,
+                lyrics=eff_lyrics,
+                identity=track.identity,
+                context_stems=sibling_stems,
+                params=dict(params or {}),
+                seed=seed,
+            )
+            res = inpainter.inpaint(inpaint_req)
+
+            # Extract the masked [start_bar, end_bar) region whether adapter returned full window or patch only
+            edit_off = int(meta["edit_offset_samples"])
+            edit_len = int(meta["edit_samples"])
+            ctx_len = int(meta["ctx_samples"])
+            if abs(len(res.audio) - ctx_len) < abs(len(res.audio) - edit_len):
+                full_win = fit_to_samples(res.audio, ctx_len)
+                patch_audio = full_win[edit_off : edit_off + edit_len]
+            else:
+                patch_audio = fit_to_samples(res.audio, edit_len)
+
+            extra_params: dict[str, Any] = {
+                "_inpaint_window_bars": [meta["ctx_start_bar"], meta["ctx_end_bar"]],
+                "_context_stems": sorted(sibling_stems.keys()),
+            }
+            if lock_timbre:
+                patch_audio, timbre_meta = self._run_timbre_match_on_array(
+                    patch_audio,
+                    track,
+                    tmp,
+                    timbre_adapter=timbre_adapter,
+                    timbre_params=timbre_params,
+                )
+                extra_params["_timbre_locked"] = timbre_meta
+
+        return self._commit_region_patch(
+            track,
+            start_bar,
+            end_bar,
+            patch_audio,
+            adapter=res.adapter,
+            take_params={**res.params, **extra_params},
+            seed=res.seed,
+            crossfade_ms=crossfade_ms,
+        )
+
+    def lock_timbre(
+        self,
+        track_id: str,
+        start_bar: int,
+        end_bar: int,
+        *,
+        adapter: str = "timbre_locker",
+        anchor_audio_path: Path | str | None = None,
+        params: dict[str, Any] | None = None,
+        crossfade_ms: float = 20.0,
+    ) -> Take:
+        """Match the timbre of [start_bar, end_bar) on a track to its identity anchor clip."""
+        track = self.data.get_track(track_id)
+        check_can_mutate_audio(track, start_bar, end_bar)
+        source_audio = self.assemble_track_audio(track, start_bar, end_bar)
+
+        with tempfile.TemporaryDirectory(prefix="daw-timbre-") as tmpdir:
+            tmp = Path(tmpdir)
+            matched, timbre_meta = self._run_timbre_match_on_array(
+                source_audio,
+                track,
+                tmp,
+                timbre_adapter=adapter,
+                anchor_audio_path=anchor_audio_path,
+                timbre_params=params,
+            )
+
+        return self._commit_region_patch(
+            track,
+            start_bar,
+            end_bar,
+            matched,
+            adapter=timbre_meta["timbre_adapter"],
+            take_params={
+                **timbre_meta["timbre_params"],
+                "_anchor_sha256": track.identity.artifact_sha256 if anchor_audio_path is None else None,
+            },
+            seed=None,
+            crossfade_ms=crossfade_ms,
+        )
 
     def select_take(self, track_id: str, clip_id: str, take_id: str) -> Clip:
         track = self.data.get_track(track_id)
