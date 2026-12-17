@@ -1,0 +1,196 @@
+"""Local evaluation utilities and CLI for testing trained `daw-instrument` LoRAs on Intel Arc XPU."""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from daw_core.store import read_audio_file, write_audio_file
+
+from . import SUPER_INSTRUMENT_INSTRUCTION
+from .guide_synth import (
+    GuideNote,
+    extract_f0_rms,
+    render_midi_file_to_guide,
+    render_notes_to_guide,
+)
+
+
+def measure_pitch_fidelity(
+    guide_audio: np.ndarray,
+    generated_audio: np.ndarray,
+    sample_rate: int = 48000,
+) -> dict[str, float]:
+    """Compare F0 pitch trajectories of the neutral guide and generated stem."""
+    f0_g, _ = extract_f0_rms(guide_audio, sample_rate)
+    f0_y, _ = extract_f0_rms(generated_audio, sample_rate)
+    n = min(len(f0_g), len(f0_y))
+    if n == 0:
+        return {"voiced_frames": 0.0, "within_1_semitone": 0.0, "within_1_semitone_octave_folded": 0.0, "median_cents_err": 999.0}
+
+    g = f0_g[:n]
+    y = f0_y[:n]
+    both = (g > 40.0) & (y > 40.0)
+    n_both = int(np.sum(both))
+    if n_both < 3:
+        return {
+            "voiced_frames": float(n_both),
+            "within_1_semitone": 0.0,
+            "within_1_semitone_octave_folded": 0.0,
+            "median_cents_err": 999.0,
+        }
+
+    cents_raw = np.abs(1200.0 * np.log2(y[both] / g[both]))
+    # Octave-folded error in [0, 600] cents (distinguishes octave shift vs wrong pitch class)
+    cents_mod = np.mod(cents_raw, 1200.0)
+    cents_folded = np.minimum(cents_mod, 1200.0 - cents_mod)
+    return {
+        "voiced_frames": float(n_both),
+        "within_1_semitone": round(float(np.mean(cents_raw < 100.0)), 4),
+        "within_1_semitone_octave_folded": round(float(np.mean(cents_folded < 100.0)), 4),
+        "median_cents_err": round(float(np.median(cents_raw)), 2),
+    }
+
+
+def render_local_xpu_eval(
+    *,
+    lora_path: Path | str | None,
+    midi_path: Path | str | None,
+    reference_audio: Path | str | None,
+    caption: str,
+    output_path: Path | str,
+    lyrics: str = "[Instrumental]",
+    vocal_language: str = "unknown",
+    duration_sec: float = 16.0,
+    lora_scale: float = 1.0,
+    config_path: str = "acestep-v15-base",
+    device: str = "auto",
+    steps: int = 40,
+    guidance_scale: float = 6.0,
+    seed: int = 1234,
+) -> dict[str, Any]:
+    """Run local ACE-Step 1.5 + optional LoRA inference on Intel Arc XPU and measure F0 pitch fidelity."""
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.inference import GenerationConfig, GenerationParams, generate_music
+
+    repo_root = str(Path(__file__).resolve().parents[2] / ".venvs" / "repos" / "ACE-Step-1.5")
+    if device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cpu"
+
+    if midi_path is not None:
+        guide = render_midi_file_to_guide(midi_path, duration_sec=duration_sec, sample_rate=48000)
+    else:
+        # Default Stage 0 unseen lyrical A-minor test melody
+        default_notes = [
+            GuideNote(0.0, 1.0, 69, 0.8), GuideNote(1.0, 1.5, 72, 0.85), GuideNote(1.5, 2.0, 76, 0.9),
+            GuideNote(2.0, 3.0, 74, 0.85), GuideNote(3.0, 4.0, 72, 0.75),
+            GuideNote(4.0, 5.0, 71, 0.8), GuideNote(5.0, 6.0, 69, 0.8), GuideNote(6.0, 7.8, 64, 0.85),
+            GuideNote(8.0, 9.0, 65, 0.82), GuideNote(9.0, 10.0, 69, 0.88), GuideNote(10.0, 11.0, 72, 0.92),
+            GuideNote(11.0, 12.0, 76, 0.95), GuideNote(12.0, 13.0, 74, 0.85),
+            GuideNote(13.0, 14.0, 72, 0.82), GuideNote(14.0, 15.8, 69, 0.85),
+        ]
+        guide = render_notes_to_guide(default_notes, duration_sec, sample_rate=48000)
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=repo_root,
+        config_path=config_path,
+        device=device,
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step init failed: {msg}")
+
+    if lora_path is not None:
+        load_msg = dit.load_lora(str(lora_path))
+        if hasattr(dit, "set_lora_scale") and abs(lora_scale - 1.0) > 1e-4:
+            dit.set_lora_scale(float(lora_scale))
+        print(f"[eval] LoRA: {load_msg}", flush=True)
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="daw-inst-eval-") as tmpdir:
+        tmp = Path(tmpdir)
+        guide_wav = tmp / "guide.wav"
+        write_audio_file(guide_wav, guide, 48000)
+
+        t0 = time.perf_counter()
+        instrumental = vocal_language == "unknown" or lyrics.strip() in ("", "[Instrumental]")
+        params = GenerationParams(
+            task_type="lego",
+            instruction=SUPER_INSTRUMENT_INSTRUCTION,
+            src_audio=str(guide_wav),
+            reference_audio=str(reference_audio) if reference_audio else None,
+            repainting_start=0.0,
+            repainting_end=float(len(guide)) / 48000.0,
+            caption=caption,
+            lyrics=lyrics,
+            instrumental=instrumental,
+            vocal_language=vocal_language,
+            duration=float(len(guide)) / 48000.0,
+            inference_steps=steps,
+            guidance_scale=guidance_scale,
+            use_adg=True,
+            shift=1.0,
+            seed=seed,
+            thinking=False,
+        )
+        cfg = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed], audio_format="flac")
+        res = generate_music(dit, llm_handler=None, params=params, config=cfg, save_dir=str(tmp))
+        dt = time.perf_counter() - t0
+        if not (res.success and res.audios):
+            raise RuntimeError(f"Generation failed: {res.error or res.status_message}")
+        shutil.copyfile(res.audios[0]["path"], out_p)
+
+    gen_audio, _ = read_audio_file(out_p, target_sr=48000)
+    fidelity = measure_pitch_fidelity(guide, gen_audio, 48000)
+    return {"output": str(out_p), "elapsed_sec": round(dt, 2), "device": device, "pitch_fidelity": fidelity}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate a trained daw-instrument LoRA locally on Intel Arc XPU")
+    parser.add_argument("--lora", type=Path, default=None, help="Path to trained PEFT LoRA adapter directory")
+    parser.add_argument("--midi", type=Path, default=None, help="Optional input MIDI file (defaults to 16s test melody)")
+    parser.add_argument("--ref", type=Path, default=None, help="Optional 5-10s timbre reference audio")
+    parser.add_argument("--caption", type=str, default="solo expressive acoustic violin, bowed strings only")
+    parser.add_argument("--lyrics", type=str, default="[Instrumental]")
+    parser.add_argument("--lang", type=str, default="unknown")
+    parser.add_argument("--duration", type=float, default=16.0)
+    parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    rep = render_local_xpu_eval(
+        lora_path=args.lora,
+        midi_path=args.midi,
+        reference_audio=args.ref,
+        caption=args.caption,
+        output_path=args.out,
+        lyrics=args.lyrics,
+        vocal_language=args.lang,
+        duration_sec=args.duration,
+        lora_scale=args.scale,
+        steps=args.steps,
+        seed=args.seed,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

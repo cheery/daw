@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Modal.com GPU training pipeline for `daw-instrument` Stage 0 (ACE-Step 1.5 LoRA Super-Instrument).
+
+Usage (from `/home/henri/daw` with `modal` installed and authenticated via `modal setup`):
+  1. Download ACE-Step 1.5 base weights + URMP solo stems (skipping .mp4 videos) onto persistent Volume:
+       modal run src/daw_instrument/modal_train.py --stage setup
+  2. Precompute 25 Hz VAE + condition encoder tensors (once, cached on Volume):
+       modal run src/daw_instrument/modal_train.py --stage preprocess
+  3. Train LoRA on A100-40GB + render Stage 0 ear-test audio at epochs 0, 10, 25, 50:
+       modal run src/daw_instrument/modal_train.py --stage train --epochs 50
+  4. Download trained LoRA + ear-test renders locally for Intel Arc XPU testing:
+       modal volume get daw-instrument-vol runs/stage0/final/adapter ./loras/stage0_urmp
+       modal volume get daw-instrument-vol runs/stage0/eval_audio ./loras/stage0_eval_audio
+
+All 3 stages can also be chained with `--stage all`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import modal
+
+APP_NAME = "daw-instrument-stage0"
+VOLUME_NAME = "daw-instrument-vol"
+VOL_MOUNT = "/vol"
+ACESTEP_ROOT = "/opt/ACE-Step-1.5"
+DRYAD_DOI_API = "https://datadryad.org/api/v2/datasets/doi%3A10.5061%2Fdryad.ng3r749"
+
+app = modal.App(APP_NAME)
+vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "ffmpeg", "libsndfile1", "curl")
+    .pip_install(
+        "torch==2.6.0",
+        "torchaudio==2.6.0",
+        "numpy>=1.26,<2.3",
+        "soundfile",
+        "scipy",
+        "peft>=0.14.0",
+        "transformers>=4.51.0,<5.0.0",
+        "diffusers>=0.32.0",
+        "accelerate>=1.0.0",
+        "huggingface_hub>=0.27.0",
+        "einops",
+        "loguru",
+        "PyWavelets",
+        "vector-quantize-pytorch",
+        "pydantic",
+        "tqdm",
+    )
+    .run_commands(
+        f"git clone --depth 1 https://github.com/ace-step/ACE-Step-1.5.git {ACESTEP_ROOT}",
+        f"pip install --no-deps -e {ACESTEP_ROOT}",
+    )
+    .add_local_dir("src/daw_core", remote_path="/app/src/daw_core")
+    .add_local_dir("src/daw_instrument", remote_path="/app/src/daw_instrument")
+    .env({"PYTHONPATH": f"/app/src:{ACESTEP_ROOT}", "HF_HOME": f"{VOL_MOUNT}/hf_cache"})
+)
+
+
+def _resolve_dryad_urmp_download_url() -> str:
+    """Resolve the direct download URL for URMP `Dataset.tar.gz` via Dryad's public v2 REST API."""
+    req = urllib.request.Request(DRYAD_DOI_API, headers={"Accept": "application/json", "User-Agent": "daw-instrument/0.1"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        ds = json.loads(resp.read().decode("utf-8"))
+    ver_href = ds["_links"]["stash:version"]["href"]
+    ver_url = ver_href if ver_href.startswith("http") else f"https://datadryad.org{ver_href}"
+    req2 = urllib.request.Request(f"{ver_url}/files", headers={"Accept": "application/json", "User-Agent": "daw-instrument/0.1"})
+    with urllib.request.urlopen(req2, timeout=30) as resp2:
+        files_data = json.loads(resp2.read().decode("utf-8"))
+    for fobj in files_data.get("_embedded", {}).get("stash:files", []):
+        if fobj.get("path", "").lower().endswith(".tar.gz"):
+            dl_href = fobj["_links"]["stash:download"]["href"]
+            return dl_href if dl_href.startswith("http") else f"https://datadryad.org{dl_href}"
+    raise RuntimeError("Could not locate Dataset.tar.gz in Dryad API response")
+
+
+def _extract_urmp_audio_and_notes_from_stream(url: str, dst_dir: Path) -> int:
+    """Stream-download URMP tar.gz and extract ONLY solo WAVs, Notes_*.txt, and MIDI (skipping ~10GB .mp4 videos)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "daw-instrument/0.1"})
+    extracted = 0
+    with urllib.request.urlopen(req, timeout=1800) as resp:
+        with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                name = member.name
+                base = os.path.basename(name)
+                keep = (
+                    (base.startswith("AuSep_") and base.lower().endswith(".wav"))
+                    or (base.startswith("Notes_") and base.lower().endswith(".txt"))
+                    or base.lower().endswith((".mid", ".midi"))
+                )
+                if not keep:
+                    continue
+                # Preserve piece folder + filename only (prevents path traversal)
+                parts = [p for p in Path(name).parts if p not in ("", ".", "..")]
+                rel = Path(*parts[-2:]) if len(parts) >= 2 else Path(base)
+                out_path = dst_dir / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is not None:
+                    with out_path.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f)
+                    extracted += 1
+                    if extracted % 25 == 0:
+                        print(f"[URMP] Extracted {extracted} audio/note files...", flush=True)
+    return extracted
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    cpu=4,
+    memory=8192,
+    timeout=3600,
+)
+def setup_assets(urmp_url: str = "", skip_urmp: bool = False) -> dict[str, Any]:
+    """Download ACE-Step 1.5 base checkpoints and URMP solo stems onto the persistent Modal Volume."""
+    from acestep.model_downloader import download_main_model, download_submodel
+
+    ckpt_dir = Path(VOL_MOUNT) / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    print("[setup] Ensuring ACE-Step 1.5 main components (VAE + Qwen3 text encoder)...", flush=True)
+    ok_main, msg_main = download_main_model(ckpt_dir)
+    print(f"[setup] main: ok={ok_main} {msg_main}", flush=True)
+    if not ok_main:
+        raise RuntimeError(f"Main model download failed: {msg_main}")
+
+    print("[setup] Ensuring acestep-v15-base...", flush=True)
+    ok_base, msg_base = download_submodel("acestep-v15-base", ckpt_dir)
+    print(f"[setup] base: ok={ok_base} {msg_base}", flush=True)
+    if not ok_base:
+        raise RuntimeError(f"acestep-v15-base download failed: {msg_base}")
+
+    urmp_dir = Path(VOL_MOUNT) / "urmp"
+    extracted = 0
+    if not skip_urmp:
+        existing_wavs = list(urmp_dir.rglob("AuSep_*.wav")) if urmp_dir.exists() else []
+        if len(existing_wavs) >= 20:
+            print(f"[setup] URMP already present on Volume ({len(existing_wavs)} AuSep WAVs), skipping download.", flush=True)
+            extracted = len(existing_wavs)
+        else:
+            dl_url = urmp_url.strip() or _resolve_dryad_urmp_download_url()
+            print(f"[setup] Streaming URMP solo audio + Notes_*.txt from {dl_url[:100]}...", flush=True)
+            extracted = _extract_urmp_audio_and_notes_from_stream(dl_url, urmp_dir)
+            print(f"[setup] Extracted {extracted} URMP audio/note files.", flush=True)
+
+    vol.commit()
+    return {"checkpoints": str(ckpt_dir), "urmp_files": extracted}
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=3600,
+)
+def preprocess_urmp(
+    run_name: str = "stage0",
+    window_sec: float = 16.0,
+    hop_sec: float = 8.0,
+    max_pairs: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build strictly disjoint URMP pairs and precompute ACE-Step 1.5 `.pt` training tensors on GPU."""
+    import numpy as np
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.training.dataset_builder_modules.preprocess_context import build_context_latents
+    from acestep.training.dataset_builder_modules.preprocess_encoder import encode_lyrics, encode_text, run_encoder
+    from daw_instrument.dataset import (
+        build_disjoint_pairs,
+        discover_urmp_stems,
+        render_pair_audio,
+        save_pairs_jsonl,
+    )
+
+    urmp_dir = Path(VOL_MOUNT) / "urmp"
+    out_root = Path(VOL_MOUNT) / "tensors" / run_name
+    train_dir = out_root / "train"
+    val_dir = out_root / "val"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    val_dir.mkdir(parents=True, exist_ok=True)
+
+    stems = discover_urmp_stems(urmp_dir)
+    if not stems:
+        raise RuntimeError(f"No URMP AuSep_*.wav stems found in {urmp_dir}. Run --stage setup first.")
+    print(f"[preprocess] Discovered {len(stems)} URMP solo stems across {len({s.piece_id for s in stems})} pieces.", flush=True)
+
+    train_pairs, val_pairs = build_disjoint_pairs(
+        stems,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
+        seed=seed,
+    )
+    if max_pairs > 0:
+        train_pairs = train_pairs[:max_pairs]
+        val_pairs = val_pairs[: max(4, max_pairs // 8)]
+    save_pairs_jsonl(train_pairs, out_root / "pairs_train.jsonl")
+    save_pairs_jsonl(val_pairs, out_root / "pairs_val.jsonl")
+    print(f"[preprocess] Built {len(train_pairs)} train pairs and {len(val_pairs)} val pairs.", flush=True)
+
+    # Symlink /vol/checkpoints into ACESTEP_ROOT/checkpoints so AceStepHandler finds cached weights
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path="acestep-v15-base",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step init failed: {msg}")
+
+    device = dit.device
+    dtype = dit.dtype
+    model = dit.model
+    vae = dit.vae
+    text_encoder = dit.text_encoder
+    text_tokenizer = dit.text_tokenizer
+    silence_latent = dit.silence_latent.to(device=device, dtype=dtype)
+
+    def _vae_encode_stereo(arr_f32: np.ndarray) -> torch.Tensor:
+        # arr_f32: [N, 2] float32 -> [1, T, 64]
+        wav = torch.from_numpy(arr_f32.T).unsqueeze(0).to(device=device, dtype=vae.dtype)
+        with torch.no_grad():
+            lat = dit.tiled_encode(wav, offload_latent_to_cpu=False)
+        # tiled_encode returns [B, 64, T] -> transpose to [B, T, 64]
+        if lat.shape[1] == 64 and lat.shape[2] != 64:
+            lat = lat.transpose(1, 2)
+        return lat.to(device=device, dtype=dtype)
+
+    def _format_prompt(instruction: str, caption: str, dur_sec: float) -> str:
+        return (
+            f"# Instruction\n{instruction}\n\n"
+            f"# Caption\n{caption}\n\n"
+            f"# Metas\n- duration: {int(round(dur_sec))} seconds\n<|endoftext|>"
+        )
+
+    def _encode_split(pairs: list[Any], split_dir: Path, label: str) -> list[str]:
+        saved_paths: list[str] = []
+        t_start = time.perf_counter()
+        for idx, pair in enumerate(pairs):
+            out_pt = split_dir / f"{pair.pair_id}.pt"
+            if out_pt.is_file():
+                saved_paths.append(str(out_pt))
+                continue
+
+            target_arr, guide_arr, ref_arr = render_pair_audio(pair, sample_rate=48000)
+            dur_sec = len(target_arr) / 48000.0
+
+            target_lat = _vae_encode_stereo(target_arr)  # [1, T, 64]
+            guide_lat = _vae_encode_stereo(guide_arr)    # [1, T, 64]
+            T = min(target_lat.shape[1], guide_lat.shape[1])
+            target_lat = target_lat[:, :T, :]
+            guide_lat = guide_lat[:, :T, :]
+
+            ref_lat = None
+            ref_order = None
+            if ref_arr is not None and len(ref_arr) >= 48000:
+                ref_lat = _vae_encode_stereo(ref_arr)
+                ref_order = torch.zeros(1, device=device, dtype=torch.long)
+
+            text_prompt = _format_prompt(pair.instruction, pair.caption, dur_sec)
+            lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+            with torch.no_grad():
+                text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                enc_hs, enc_mask = run_encoder(
+                    model,
+                    text_hidden_states=text_hs,
+                    text_attention_mask=text_mask,
+                    lyric_hidden_states=lyr_hs,
+                    lyric_attention_mask=lyr_mask,
+                    device=device,
+                    dtype=dtype,
+                    refer_audio_hidden_states_packed=ref_lat,
+                    refer_audio_order_mask=ref_order,
+                )
+                ctx_lat = build_context_latents(
+                    silence_latent,
+                    T,
+                    device,
+                    dtype,
+                    src_latents=guide_lat,
+                )  # [1, T, 128]
+
+            attn_mask = torch.ones(T, dtype=torch.bool)
+            torch.save(
+                {
+                    "pair_id": pair.pair_id,
+                    "instrument_code": pair.instrument_code,
+                    "modality": pair.modality,
+                    "target_latents": target_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                    "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                    "attention_mask": attn_mask,
+                    "encoder_hidden_states": enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
+                    "encoder_attention_mask": enc_mask.squeeze(0).cpu(),
+                },
+                out_pt,
+            )
+            saved_paths.append(str(out_pt))
+            if (idx + 1) % 25 == 0 or idx + 1 == len(pairs):
+                dt = time.perf_counter() - t_start
+                print(f"[preprocess:{label}] {idx + 1}/{len(pairs)} ({dt:.1f}s)", flush=True)
+
+        (split_dir / "manifest.json").write_text(
+            json.dumps({"samples": saved_paths}, indent=2), encoding="utf-8"
+        )
+        return saved_paths
+
+    tr_paths = _encode_split(train_pairs, train_dir, "train")
+    va_paths = _encode_split(val_pairs, val_dir, "val")
+    vol.commit()
+    return {"train_tensors": len(tr_paths), "val_tensors": len(va_paths), "tensor_root": str(out_root)}
+
+
+def _build_stage0_eval_melody() -> list[Any]:
+    """Unseen 8-bar (16.0s @ 120 BPM) A-minor lyrical melody used to ear-test timbre switching across epochs."""
+    from daw_instrument.guide_synth import GuideNote
+
+    # Phrase A (bars 1-4) + Phrase B (bars 5-8) with varied durations & dynamics
+    seq = [
+        (0.0, 1.0, 69, 0.80), (1.0, 1.5, 72, 0.85), (1.5, 2.0, 76, 0.90),
+        (2.0, 3.0, 74, 0.85), (3.0, 4.0, 72, 0.75),
+        (4.0, 4.75, 71, 0.80), (4.75, 5.5, 69, 0.78), (5.5, 6.0, 67, 0.75),
+        (6.0, 7.8, 64, 0.85),
+        (8.0, 9.0, 65, 0.82), (9.0, 9.5, 69, 0.88), (9.5, 10.0, 72, 0.92),
+        (10.0, 11.0, 76, 0.95), (11.0, 12.0, 74, 0.85),
+        (12.0, 12.5, 72, 0.82), (12.5, 13.0, 71, 0.80), (13.0, 14.0, 69, 0.88),
+        (14.0, 15.8, 69, 0.75),
+    ]
+    return [GuideNote(s, e, p, v) for s, e, p, v in seq]
+
+
+def _render_eval_grid(
+    dit: Any,
+    eval_dir: Path,
+    epoch_tag: str,
+    val_refs: dict[str, tuple[str, str]],
+) -> dict[str, Any]:
+    """Render the same unseen 16s melody across multiple target instruments and compute F0 pitch fidelity."""
+    import numpy as np
+    import soundfile as sf
+    from acestep.inference import GenerationConfig, GenerationParams, generate_music
+    from daw_instrument import SUPER_INSTRUMENT_INSTRUCTION
+    from daw_instrument.guide_synth import extract_f0_rms, render_notes_to_guide
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    guide_wav = eval_dir / "eval_melody_guide.wav"
+    notes = _build_stage0_eval_melody()
+    guide_audio = render_notes_to_guide(notes, 16.0, sample_rate=48000)
+    if not guide_wav.is_file():
+        sf.write(guide_wav, guide_audio, 48000, subtype="PCM_24")
+
+    f0_guide, _ = extract_f0_rms(guide_audio, 48000)
+    metrics: dict[str, Any] = {}
+
+    for inst_code, (ref_wav_path, caption) in val_refs.items():
+        params = GenerationParams(
+            task_type="lego",
+            instruction=SUPER_INSTRUMENT_INSTRUCTION,
+            src_audio=str(guide_wav),
+            reference_audio=ref_wav_path,
+            repainting_start=0.0,
+            repainting_end=16.0,
+            caption=caption,
+            lyrics="[Instrumental]",
+            instrumental=True,
+            vocal_language="unknown",
+            bpm=120,
+            keyscale="A minor",
+            timesignature="4",
+            duration=16.0,
+            inference_steps=40,
+            guidance_scale=6.0,
+            use_adg=True,
+            shift=1.0,
+            seed=1234,
+            thinking=False,
+        )
+        cfg = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[1234], audio_format="flac")
+        res = generate_music(dit, llm_handler=None, params=params, config=cfg, save_dir=str(eval_dir / "tmp"))
+        if res.success and res.audios:
+            out_flac = eval_dir / f"{epoch_tag}_{inst_code}.flac"
+            shutil.copyfile(res.audios[0]["path"], out_flac)
+            gen_arr, _ = sf.read(out_flac, always_2d=True, dtype="float32")
+            f0_gen, _ = extract_f0_rms(gen_arr, 48000)
+            n = min(len(f0_guide), len(f0_gen))
+            both_voiced = (f0_guide[:n] > 40.0) & (f0_gen[:n] > 40.0)
+            if int(np.sum(both_voiced)) >= 10:
+                cents_err = np.abs(1200.0 * np.log2(f0_gen[:n][both_voiced] / f0_guide[:n][both_voiced]))
+                # Fold octave ambiguity only in diagnostic printout; track exact raw semitone accuracy
+                within_semi = float(np.mean(cents_err < 100.0))
+                med_cents = float(np.median(cents_err))
+            else:
+                within_semi, med_cents = 0.0, 999.0
+            metrics[inst_code] = {
+                "file": out_flac.name,
+                "within_1_semitone": round(within_semi, 3),
+                "median_cents_err": round(med_cents, 1),
+            }
+            print(f"[eval:{epoch_tag}] {inst_code}: {metrics[inst_code]}", flush=True)
+    return metrics
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=7200,
+)
+def train_lora(
+    run_name: str = "stage0",
+    epochs: int = 50,
+    lr: float = 1e-4,
+    rank: int = 16,
+    alpha: int = 32,
+    grad_accum: int = 4,
+    cfg_dropout: float = 0.15,
+    eval_every: int = 15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with CFG dropout."""
+    import soundfile as sf
+    import torch
+    import torch.nn.functional as F
+    from acestep.handler import AceStepHandler
+    from daw_core.store import read_audio_file
+    from daw_instrument.dataset import URMP_INSTRUMENTS, load_pairs_jsonl
+    from peft import LoraConfig, get_peft_model
+
+    torch.manual_seed(seed)
+    random.seed(seed)
+
+    tensor_root = Path(VOL_MOUNT) / "tensors" / run_name
+    train_files = sorted((tensor_root / "train").glob("*.pt"))
+    val_files = sorted((tensor_root / "val").glob("*.pt"))
+    if not train_files:
+        raise RuntimeError(f"No preprocessed .pt tensors found in {tensor_root / 'train'}. Run --stage preprocess first.")
+
+    run_dir = Path(VOL_MOUNT) / "runs" / run_name
+    eval_dir = run_dir / "eval_audio"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    eval_dir.mkdir(parents=True, exist_ok=True)
+
+    # Link checkpoints into ACESTEP_ROOT
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path="acestep-v15-base",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step init failed: {msg}")
+
+    # Pick up to 4 real validation instrument reference clips for consistent ear-testing across epochs
+    val_refs: dict[str, tuple[str, str]] = {}
+    all_pairs = load_pairs_jsonl(tensor_root / "pairs_val.jsonl") + load_pairs_jsonl(tensor_root / "pairs_train.jsonl")
+    for target_inst in ("vn", "tpt", "vc", "cl", "fl", "sax"):
+        if len(val_refs) >= 4:
+            break
+        match = next((p for p in all_pairs if p.instrument_code == target_inst and p.ref_audio_path), None)
+        if match is None:
+            match = next((p for p in all_pairs if p.instrument_code == target_inst), None)
+        if match is not None:
+            ref_src = match.ref_audio_path or match.target_audio_path
+            r0 = match.ref_start_sec if match.ref_audio_path else match.target_start_sec
+            r1 = match.ref_end_sec if match.ref_audio_path else min(match.target_end_sec, match.target_start_sec + 8.0)
+            arr, sr = read_audio_file(ref_src, target_sr=48000)
+            seg = arr[int(r0 * sr) : int(r1 * sr)]
+            ref_wav = eval_dir / f"ref_{target_inst}.wav"
+            sf.write(ref_wav, seg, 48000, subtype="PCM_24")
+            _, cap = URMP_INSTRUMENTS.get(target_inst, (target_inst, match.caption))
+            val_refs[target_inst] = (str(ref_wav), cap)
+
+    print(f"[train] Loaded {len(train_files)} train / {len(val_files)} val tensors. Eval instruments: {list(val_refs)}", flush=True)
+
+    # Epoch 0 baseline ear-test BEFORE LoRA injection
+    eval_history: dict[str, Any] = {}
+    eval_history["epoch_00"] = _render_eval_grid(dit, eval_dir, "epoch_00", val_refs)
+
+    # Freeze base model & inject PEFT LoRA into DiT decoder (100% compatible with AceStepHandler.load_lora!)
+    model = dit.model
+    model.requires_grad_(False)
+    peft_cfg = LoraConfig(
+        r=rank,
+        lora_alpha=alpha,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        bias="none",
+    )
+    model.decoder = get_peft_model(model.decoder, peft_cfg)
+    model.decoder.print_trainable_parameters()
+
+    device = dit.device
+    dtype = dit.dtype
+    null_emb = model.null_condition_emb.to(device=device, dtype=dtype)
+
+    trainable = [p for p in model.decoder.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+    total_opt_steps = max(1, (len(train_files) * epochs) // max(1, grad_accum))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
+
+    def _step_loss(sample: dict[str, Any], apply_cfg_drop: bool) -> torch.Tensor:
+        x0 = sample["target_latents"].unsqueeze(0).to(device=device, dtype=dtype)
+        ctx = sample["context_latents"].unsqueeze(0).to(device=device, dtype=dtype)
+        attn = sample["attention_mask"].unsqueeze(0).to(device=device, dtype=dtype)
+        enc_hs = sample["encoder_hidden_states"].unsqueeze(0).to(device=device, dtype=dtype)
+        enc_mask = sample["encoder_attention_mask"].unsqueeze(0).to(device=device, dtype=dtype)
+
+        if apply_cfg_drop and random.random() < cfg_dropout:
+            enc_hs = null_emb.expand_as(enc_hs)
+
+        x1 = torch.randn_like(x0)
+        # Continuous logit-normal flow-matching timestep matching acestep-v15-base
+        t = torch.sigmoid(torch.randn((1,), device=device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3).to(dtype)
+        t_ = t.view(1, 1, 1)
+        xt = t_ * x1 + (1.0 - t_) * x0
+
+        with torch.autocast(device_type="cuda", dtype=dtype):
+            pred_v = model.decoder(
+                hidden_states=xt,
+                timestep=t,
+                timestep_r=t,
+                attention_mask=attn,
+                encoder_hidden_states=enc_hs,
+                encoder_attention_mask=enc_mask,
+                context_latents=ctx,
+            )[0]
+            target_v = x1 - x0
+            loss = F.mse_loss(pred_v.float(), target_v.float())
+        return loss
+
+    # Cache tensors in RAM (Stage 0 URMP is ~400-600 small .pt files -> <1.5 GB RAM!)
+    train_data = [torch.load(p, map_location="cpu", weights_only=False) for p in train_files]
+    val_data = [torch.load(p, map_location="cpu", weights_only=False) for p in val_files]
+
+    t_train0 = time.perf_counter()
+    loss_log: list[dict[str, float]] = []
+
+    for epoch in range(1, epochs + 1):
+        model.decoder.train()
+        random.shuffle(train_data)
+        optimizer.zero_grad(set_to_none=True)
+        running_loss = 0.0
+
+        for step_idx, sample in enumerate(train_data, 1):
+            loss = _step_loss(sample, apply_cfg_drop=True)
+            (loss / float(grad_accum)).backward()
+            running_loss += float(loss.item())
+
+            if step_idx % grad_accum == 0 or step_idx == len(train_data):
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+
+        avg_train = running_loss / max(1, len(train_data))
+
+        # Validation loss
+        model.decoder.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for vs in val_data:
+                val_loss += float(_step_loss(vs, apply_cfg_drop=False).item())
+        avg_val = val_loss / max(1, len(val_data))
+        cur_lr = float(optimizer.param_groups[0]["lr"])
+        loss_log.append({"epoch": epoch, "train_loss": round(avg_train, 5), "val_loss": round(avg_val, 5), "lr": cur_lr})
+        print(
+            f"[epoch {epoch:03d}/{epochs:03d}] train={avg_train:.4f} val={avg_val:.4f} lr={cur_lr:.2e} ({time.perf_counter()-t_train0:.0f}s)",
+            flush=True,
+        )
+
+        if epoch % eval_every == 0 or epoch == epochs:
+            ckpt_out = run_dir / f"epoch_{epoch:03d}" / "adapter"
+            ckpt_out.parent.mkdir(parents=True, exist_ok=True)
+            model.decoder.save_pretrained(str(ckpt_out))
+            eval_history[f"epoch_{epoch:03d}"] = _render_eval_grid(dit, eval_dir, f"epoch_{epoch:03d}", val_refs)
+            vol.commit()
+
+    final_adapter = run_dir / "final" / "adapter"
+    final_adapter.parent.mkdir(parents=True, exist_ok=True)
+    model.decoder.save_pretrained(str(final_adapter))
+    summary = {
+        "run_name": run_name,
+        "epochs": epochs,
+        "rank": rank,
+        "alpha": alpha,
+        "train_samples": len(train_data),
+        "val_samples": len(val_data),
+        "final_adapter": str(final_adapter),
+        "eval_history": eval_history,
+        "loss_log": loss_log,
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    vol.commit()
+    print(f"[train] DONE! Saved final PEFT LoRA adapter to {final_adapter}", flush=True)
+    return summary
+
+
+@app.local_entrypoint()
+def main(
+    stage: str = "all",
+    run_name: str = "stage0",
+    urmp_url: str = "",
+    epochs: int = 50,
+    lr: float = 1e-4,
+    rank: int = 16,
+    alpha: int = 32,
+    max_pairs: int = 0,
+) -> None:
+    if stage in ("setup", "all"):
+        print("==> Stage 1/3: setup_assets", flush=True)
+        print(setup_assets.remote(urmp_url=urmp_url))
+    if stage in ("preprocess", "all"):
+        print("==> Stage 2/3: preprocess_urmp", flush=True)
+        print(preprocess_urmp.remote(run_name=run_name, max_pairs=max_pairs))
+    if stage in ("train", "all"):
+        print("==> Stage 3/3: train_lora", flush=True)
+        res = train_lora.remote(run_name=run_name, epochs=epochs, lr=lr, rank=rank, alpha=alpha)
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))

@@ -36,6 +36,7 @@ packages = [
     "src/daw_cli",
     "src/daw_mcp",
     "src/daw_web",
+    "src/daw_instrument",
 ]
 
 [tool.pytest.ini_options]
