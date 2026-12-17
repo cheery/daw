@@ -346,6 +346,82 @@ class DawWebApp:
             self._save_project(p)
             return {"clip": clip.to_dict(), "project": self.get_project_payload()}
 
+    def split_clip(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            left, right = p.split_clip(track_id, int(body["bar"]))
+            self._save_project(p)
+            return {"left": left.to_dict(), "right": right.to_dict(), "project": self.get_project_payload()}
+
+    def comp_region(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            take = p.comp_region(
+                track_id,
+                str(body["source_track_id"]),
+                int(body["start_bar"]),
+                int(body["end_bar"]),
+                start_beat=float(body.get("start_beat", 1.0)),
+                end_beat=float(body.get("end_beat", 1.0)),
+                crossfade_ms=float(body.get("crossfade_ms", 25.0)),
+                gain_db=float(body.get("gain_db", 0.0)),
+                pin=bool(body.get("pin", False)),
+            )
+            self._save_project(p)
+            return {"take": take.to_dict(), "project": self.get_project_payload()}
+
+    def generate_ai_layer(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Run ACE-Step 1.5 (repaint in-place, or cover/lego onto a new take track)."""
+        with self._lock:
+            p = self._sync_from_disk()
+            sb = int(body["start_bar"])
+            eb = int(body["end_bar"])
+            params = dict(body.get("params") or {})
+            task_type = str(params.get("task_type", "repaint")).strip().lower()
+            prompt = str(body.get("prompt", ""))
+            lyrics = str(body.get("lyrics", ""))
+            seed = int(body["seed"]) if body.get("seed") is not None else int(time.time() * 1000) % 100000
+            crossfade_ms = float(body.get("crossfade_ms", 25.0))
+            context_bars = int(body.get("context_bars", 2 if task_type == "repaint" else 0))
+
+            target_tid = track_id
+            if bool(body.get("new_track", False)) or task_type in ("cover", "lego"):
+                new_tid = str(body.get("new_track_id") or f"{task_type}_{seed}")
+                base_tid = new_tid
+                n = 2
+                while any(t.id == new_tid for t in p.data.tracks):
+                    new_tid = f"{base_tid}_{n}"
+                    n += 1
+                track_name = str(params.get("track_name", "")).strip()
+                label = str(body.get("new_track_name") or (
+                    f"AI {task_type.title()} {track_name} ({seed})" if track_name else f"AI {task_type.title()} ({seed})"
+                ))
+                role = track_name.lower() if track_name.lower() in {"drums", "bass", "guitar", "keyboard", "keys", "vocals", "lead_vocal"} else "other"
+                if role == "vocals":
+                    role = "lead_vocal"
+                elif role == "keyboard":
+                    role = "keys"
+                new_t = p.add_track(new_tid, label, role=role, adapter="inpainter")
+                new_t.mix.mute = bool(body.get("mute_new_track", task_type == "cover"))
+                if "source_track_id" not in params:
+                    params["source_track_id"] = "__active_mix__" if task_type == "lego" else track_id
+                target_tid = new_tid
+
+            take = p.inpaint_region(
+                target_tid,
+                sb,
+                eb,
+                adapter=str(body.get("adapter", "inpainter")),
+                prompt=prompt,
+                lyrics=lyrics,
+                params=params,
+                seed=seed,
+                context_bars=context_bars,
+                crossfade_ms=crossfade_ms,
+            )
+            self._save_project(p)
+            return {"track_id": target_tid, "take": take.to_dict(), "project": self.get_project_payload()}
+
     def render_region(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             p = self._sync_from_disk()
@@ -744,6 +820,15 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                         return
                     if action == "select-take":
                         self._send_json(app.select_take(track_id, body))
+                        return
+                    if action == "split":
+                        self._send_json(app.split_clip(track_id, body))
+                        return
+                    if action == "comp":
+                        self._send_json(app.comp_region(track_id, body))
+                        return
+                    if action == "ai-layer":
+                        self._send_json(app.generate_ai_layer(track_id, body))
                         return
                     if action == "render":
                         self._send_json(app.render_region(track_id, body))

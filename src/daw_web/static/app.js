@@ -18,9 +18,13 @@
     project: null,
     peaksByTrack: {},
     selectedTrackId: null,
+    compTargetId: null,
     selStart: 1,
+    selStartBeat: 1.0,
     selEnd: 5,
-    dragAnchorBar: null,
+    selEndBeat: 1.0,
+    snapMode: "bar", // "bar" | "beat" | "half"
+    dragAnchorUnits: null,
     zoom: 1.0,
     scrollLeft: 0,
     // Piano roll state for selected track
@@ -60,8 +64,26 @@
   const elClockSec = document.getElementById("clock-sec");
   const elSelStart = document.getElementById("sel-start");
   const elSelEnd = document.getElementById("sel-end");
+  const elSnapSelect = document.getElementById("snap-select");
+  const elSelReadout = document.getElementById("sel-readout");
   const elLoop = document.getElementById("chk-loop");
   const elActiveLabel = document.getElementById("active-track-label");
+  const elCompTarget = document.getElementById("comp-target");
+  const elCompXfade = document.getElementById("comp-xfade");
+  const elCompGain = document.getElementById("comp-gain");
+  const elCompPin = document.getElementById("comp-pin");
+  const elAiMode = document.getElementById("ai-mode");
+  const elAiModel = document.getElementById("ai-model");
+  const elAiLang = document.getElementById("ai-lang");
+  const elAiStrengthWrap = document.getElementById("ai-strength-wrap");
+  const elAiStrength = document.getElementById("ai-strength");
+  const elAiStemWrap = document.getElementById("ai-stem-wrap");
+  const elAiStem = document.getElementById("ai-stem");
+  const elAiSeed = document.getElementById("ai-seed");
+  const elAiPrompt = document.getElementById("ai-prompt");
+  const elAiLyrics = document.getElementById("ai-lyrics");
+  const elAiRunBtn = document.getElementById("btn-ai-run");
+  const elAiStatus = document.getElementById("ai-status");
   const elPRCanvas = document.getElementById("piano-roll-canvas");
   const elPRDur = document.getElementById("pr-dur");
   const elChordsInput = document.getElementById("chords-input");
@@ -104,8 +126,32 @@
     return quartersPerBar * (60.0 / bpm);
   }
 
+  function beatsPerBar() {
+    const ts = (state.project && state.project.time_signatures && state.project.time_signatures[0]) || { numerator: 4, denominator: 4 };
+    return ts.numerator || 4;
+  }
+
+  function barBeatToFloatBar(bar, beat) {
+    return (bar - 1) + ((beat - 1) / beatsPerBar());
+  }
+
+  function barBeatToSec(bar, beat) {
+    return barBeatToFloatBar(bar, beat) * barDurationSec();
+  }
+
   function barToSec(bar) {
     return (bar - 1) * barDurationSec();
+  }
+
+  function selBoundsFloatBars() {
+    const a = barBeatToFloatBar(state.selStart, state.selStartBeat);
+    const b = barBeatToFloatBar(state.selEnd, state.selEndBeat);
+    return { startBarF: a, endBarF: Math.max(a + 0.125, b) };
+  }
+
+  function selBoundsSec() {
+    const { startBarF, endBarF } = selBoundsFloatBars();
+    return { startSec: startBarF * barDurationSec(), endSec: endBarF * barDurationSec() };
   }
 
   function secToBarBeat(sec) {
@@ -209,8 +255,9 @@
 
     const totalDur = state.project.duration_sec || totalBarsCount() * barDurationSec();
     const loopOn = elLoop.checked;
-    const loopStart = Math.max(0, Math.min(barToSec(state.selStart), Math.max(0, totalDur - 0.2)));
-    const loopEnd = Math.min(totalDur, Math.max(loopStart + 0.2, barToSec(state.selEnd)));
+    const { startSec: rawLoopStart, endSec: rawLoopEnd } = selBoundsSec();
+    const loopStart = Math.max(0, Math.min(rawLoopStart, Math.max(0, totalDur - 0.2)));
+    const loopEnd = Math.min(totalDur, Math.max(loopStart + 0.2, rawLoopEnd));
     let offset = Math.max(0, Math.min(fromSec, Math.max(0, totalDur - 0.05)));
     if (loopOn && (offset < loopStart || offset >= loopEnd)) offset = loopStart;
 
@@ -337,8 +384,9 @@
     const barW = w / nBars;
 
     // Selection highlight
-    const sx = (state.selStart - 1) * barW;
-    const sw = (state.selEnd - state.selStart) * barW;
+    const { startBarF, endBarF } = selBoundsFloatBars();
+    const sx = startBarF * barW;
+    const sw = (endBarF - startBarF) * barW;
     ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
     ctx.fillRect(sx, 0, sw, h);
 
@@ -463,8 +511,9 @@
     }
 
     // Selection overlay
-    const sx = (state.selStart - 1) * barW;
-    const sw = (state.selEnd - state.selStart) * barW;
+    const { startBarF, endBarF } = selBoundsFloatBars();
+    const sx = startBarF * barW;
+    const sw = (endBarF - startBarF) * barW;
     ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
     ctx.fillRect(sx, 0, sw, h);
     ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
@@ -643,12 +692,55 @@
   function syncSelectionInputs() {
     const maxEnd = totalBarsCount() + 1;
     state.selStart = Math.max(1, Math.min(state.selStart, maxEnd - 1));
-    state.selEnd = Math.max(state.selStart + 1, Math.min(state.selEnd, maxEnd));
+    state.selEnd = Math.max(state.selStart, Math.min(state.selEnd, maxEnd));
+    if (state.selEnd === state.selStart && state.selEndBeat <= state.selStartBeat) {
+      state.selEnd = Math.min(maxEnd, state.selStart + 1);
+      state.selEndBeat = 1.0;
+    }
     elSelStart.value = String(state.selStart);
     elSelEnd.value = String(state.selEnd);
+    if (elSelReadout) {
+      const { startSec, endSec } = selBoundsSec();
+      const sLbl = state.selStartBeat === 1 ? `${state.selStart}` : `${state.selStart}:${state.selStartBeat.toFixed(1)}`;
+      const eLbl = state.selEndBeat === 1 ? `${state.selEnd}` : `${state.selEnd}:${state.selEndBeat.toFixed(1)}`;
+      elSelReadout.textContent = `Sel ${sLbl}..${eLbl} (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s) •`;
+    }
     drawRuler();
     drawAllTrackCanvases();
     drawPianoRoll();
+  }
+
+  async function doCompFromTrack(sourceTrackId) {
+    const targetId = state.compTargetId || (elCompTarget && elCompTarget.value);
+    if (!targetId) {
+      showToast("Pick or create a Comp Target track first", true);
+      return;
+    }
+    if (targetId === sourceTrackId) {
+      showToast("Source and Comp Target track are the same", true);
+      return;
+    }
+    const xfade = parseFloat(elCompXfade.value) || 25.0;
+    const gainDb = parseFloat(elCompGain.value) || 0.0;
+    const pin = Boolean(elCompPin.checked);
+    await api(`/api/tracks/${encodeURIComponent(targetId)}/comp`, {
+      method: "POST",
+      body: JSON.stringify({
+        source_track_id: sourceTrackId,
+        start_bar: state.selStart,
+        end_bar: state.selEnd,
+        start_beat: state.selStartBeat,
+        end_beat: state.selEndBeat,
+        crossfade_ms: xfade,
+        gain_db: gainDb,
+        pin,
+      }),
+    });
+    const srcTrack = state.project.tracks.find((t) => t.id === sourceTrackId);
+    const dstTrack = state.project.tracks.find((t) => t.id === targetId);
+    showToast(`Comped ${srcTrack ? srcTrack.name : sourceTrackId} → ${dstTrack ? dstTrack.name : targetId} (${xfade}ms xfade)`);
+    await refreshProject(true);
+    if (state.isPlaying) startPlayback(state.playheadSec);
   }
 
   async function selectTrack(trackId) {
@@ -699,6 +791,15 @@
     if (!state.selectedTrackId || !p.tracks.some((t) => t.id === state.selectedTrackId)) {
       state.selectedTrackId = p.tracks.length ? p.tracks[0].id : null;
     }
+    if (!state.compTargetId || !p.tracks.some((t) => t.id === state.compTargetId)) {
+      const compTrack = p.tracks.find((t) => t.id === "comp" || t.id.startsWith("comp"));
+      state.compTargetId = compTrack ? compTrack.id : (p.tracks.length ? p.tracks[0].id : null);
+    }
+    if (elCompTarget) {
+      elCompTarget.innerHTML = p.tracks
+        .map((t) => `<option value="${t.id}" ${t.id === state.compTargetId ? "selected" : ""}>${t.name}</option>`)
+        .join("");
+    }
 
     elTracks.innerHTML = "";
     for (const track of p.tracks) {
@@ -744,10 +845,13 @@
           </div>
           <div class="track-controls-row">
             ${takeSelectHtml}
-            <button class="btn btn-xs" data-act="plan" title="Plan symbolic score.abc (YuE2)">Plan</button>
+            ${track.id !== state.compTargetId
+              ? `<button class="btn btn-xs btn-comp" data-act="comp-from" title="Copy selected range from this track into Comp Target">✂ → Comp</button>`
+              : `<span class="role-tag" style="color:#86efac;border:1px solid #22c55e;">COMP TARGET</span>`}
+            <button class="btn btn-xs" data-act="inpaint" title="Open ACE-Step Repaint/Cover/Lego for this track">✨ AI</button>
             <button class="btn btn-xs" data-act="render" title="Render selected bars">Render</button>
-            <button class="btn btn-xs" data-act="inpaint" title="Inpaint selected bars">Inpaint</button>
-            <button class="btn btn-xs" data-act="explode" title="Explode track into beat-aligned stems">Explode</button>
+            <button class="btn btn-xs" data-act="plan" title="Plan symbolic score.abc (YuE2)">Plan</button>
+            <button class="btn btn-xs" data-act="explode" title="Explode track into stems">Explode</button>
           </div>
         </div>
         <div class="track-lane-wrap">
@@ -867,20 +971,18 @@
         await refreshProject(true);
       });
 
-      header.querySelector('[data-act="inpaint"]').addEventListener("click", async () => {
-        showToast(`Inpainting ${track.name} [${state.selStart}..${state.selEnd})…`);
-        await api(`/api/tracks/${encodeURIComponent(track.id)}/inpaint`, {
-          method: "POST",
-          body: JSON.stringify({
-            start_bar: state.selStart,
-            end_bar: state.selEnd,
-            params: { backend: "dsp" },
-            lock_timbre: track.identity && track.identity.type === "audio_anchor",
-            timbre_params: { backend: "dsp" },
-          }),
-        });
-        showToast(`Inpainted ${track.name} [${state.selStart}..${state.selEnd})`);
-        await refreshProject(true);
+      const compBtn = header.querySelector('[data-act="comp-from"]');
+      if (compBtn) {
+        compBtn.addEventListener("click", () => doCompFromTrack(track.id));
+      }
+
+      header.querySelector('[data-act="inpaint"]').addEventListener("click", () => {
+        selectTrack(track.id);
+        openDrawerTab("comp-ai");
+        if (elAiPrompt && !elAiPrompt.value.trim() && track.identity && track.identity.prompt) {
+          elAiPrompt.value = track.identity.prompt;
+        }
+        showToast(`Ready to run ACE-Step on "${track.name}" — edit prompt/lyrics below and click Run`);
       });
 
       header.querySelector('[data-act="explode"]').addEventListener("click", async () => {
@@ -910,27 +1012,45 @@
       laneWrap.scrollLeft = state.scrollLeft;
       laneWrap.addEventListener("scroll", () => syncHorizontalScroll(laneWrap.scrollLeft, laneWrap));
 
-      // Timeline drag selection
+      // Timeline drag selection (bar, beat, or 1/2 beat snap)
       const canvas = row.querySelector("canvas.track-canvas");
-      const xToBar = (ev) => {
+      const unitsPerBar = () => {
+        if (state.snapMode === "beat") return beatsPerBar();
+        if (state.snapMode === "half") return beatsPerBar() * 2;
+        return 1;
+      };
+      const unitToBarBeat = (u) => {
+        const upb = unitsPerBar();
+        const bar = Math.floor(u / upb) + 1;
+        const beat = 1.0 + ((u % upb) / upb) * beatsPerBar();
+        return { bar, beat };
+      };
+      const xToUnit = (ev) => {
         const rect = canvas.getBoundingClientRect();
         const frac = Math.max(0, Math.min(0.9999, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-        return Math.floor(frac * totalBarsCount()) + 1;
+        return Math.floor(frac * totalBarsCount() * unitsPerBar());
+      };
+      const applyUnitRange = (uA, uB) => {
+        const lo = Math.min(uA, uB);
+        const hi = Math.max(uA, uB) + 1;
+        const s = unitToBarBeat(lo);
+        const e = unitToBarBeat(hi);
+        state.selStart = s.bar;
+        state.selStartBeat = s.beat;
+        state.selEnd = e.bar;
+        state.selEndBeat = e.beat;
+        syncSelectionInputs();
       };
       canvas.addEventListener("mousedown", (ev) => {
         selectTrack(track.id);
-        const bar = xToBar(ev);
-        state.dragAnchorBar = bar;
-        state.selStart = bar;
-        state.selEnd = bar + 1;
-        syncSelectionInputs();
+        const u = xToUnit(ev);
+        state.dragAnchorUnits = u;
+        applyUnitRange(u, u);
       });
       canvas.addEventListener("mousemove", (ev) => {
-        if (state.dragAnchorBar === null) return;
-        const bar = xToBar(ev);
-        state.selStart = Math.min(state.dragAnchorBar, bar);
-        state.selEnd = Math.max(state.dragAnchorBar, bar) + 1;
-        syncSelectionInputs();
+        if (state.dragAnchorUnits === null) return;
+        const u = xToUnit(ev);
+        applyUnitRange(state.dragAnchorUnits, u);
       });
 
       elTracks.appendChild(row);
@@ -941,8 +1061,8 @@
   }
 
   window.addEventListener("mouseup", () => {
-    const wasDraggingSelection = state.dragAnchorBar !== null;
-    state.dragAnchorBar = null;
+    const wasDraggingSelection = state.dragAnchorUnits !== null;
+    state.dragAnchorUnits = null;
     state.prDrag = null;
     if (wasDraggingSelection && state.isPlaying && elLoop.checked) {
       startPlayback(state.playheadSec);
@@ -1187,13 +1307,143 @@
 
   elSelStart.addEventListener("change", () => {
     state.selStart = parseInt(elSelStart.value, 10) || 1;
+    state.selStartBeat = 1.0;
     syncSelectionInputs();
     if (state.isPlaying && elLoop.checked) startPlayback(state.playheadSec);
   });
   elSelEnd.addEventListener("change", () => {
     state.selEnd = parseInt(elSelEnd.value, 10) || state.selStart + 1;
+    state.selEndBeat = 1.0;
     syncSelectionInputs();
     if (state.isPlaying && elLoop.checked) startPlayback(state.playheadSec);
+  });
+  if (elSnapSelect) {
+    elSnapSelect.addEventListener("change", () => {
+      state.snapMode = elSnapSelect.value || "bar";
+      showToast(`Selection snap: ${elSnapSelect.options[elSnapSelect.selectedIndex].text}`);
+    });
+  }
+
+  // ── Comp & ACE-Step Drawer Controls ─────────────────────────────────
+
+  if (elCompTarget) {
+    elCompTarget.addEventListener("change", () => {
+      state.compTargetId = elCompTarget.value;
+      renderProjectUI();
+    });
+  }
+
+  document.getElementById("btn-new-comp").addEventListener("click", async () => {
+    const name = window.prompt("New Comp Target track name:", "Comp Master 2");
+    if (!name || !name.trim()) return;
+    const tid = name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_|_$/g, "") || `comp_${Date.now()}`;
+    await api("/api/tracks", {
+      method: "POST",
+      body: JSON.stringify({ track_id: tid, name: name.trim(), role: "other", adapter: "inpainter" }),
+    });
+    state.compTargetId = tid;
+    showToast(`Created Comp Target "${name.trim()}"`);
+    await refreshProject(true);
+  });
+
+  document.getElementById("btn-comp-copy").addEventListener("click", () => {
+    if (!state.selectedTrackId) {
+      showToast("Select a source track first", true);
+      return;
+    }
+    doCompFromTrack(state.selectedTrackId);
+  });
+
+  document.getElementById("btn-split-clip").addEventListener("click", async () => {
+    if (!state.selectedTrackId) return;
+    await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/split`, {
+      method: "POST",
+      body: JSON.stringify({ bar: state.selStart }),
+    });
+    showToast(`Split clip on "${state.selectedTrackId}" at bar ${state.selStart}`);
+    await refreshProject(true);
+  });
+
+  function updateAiModeVisibility() {
+    const mode = elAiMode.value;
+    elAiStrengthWrap.classList.toggle("hidden", mode !== "cover");
+    elAiStemWrap.classList.toggle("hidden", mode !== "lego");
+    if (mode === "lego" && elAiModel.value === "acestep-v15-turbo") {
+      elAiModel.value = "acestep-v15-xl-base";
+    } else if ((mode === "repaint" || mode === "cover") && elAiModel.value === "acestep-v15-base") {
+      elAiModel.value = "acestep-v15-turbo";
+    }
+  }
+  if (elAiMode) {
+    elAiMode.addEventListener("change", updateAiModeVisibility);
+    updateAiModeVisibility();
+  }
+
+  document.getElementById("btn-ai-rand-seed").addEventListener("click", () => {
+    elAiSeed.value = String(Math.floor(1 + Math.random() * 99999));
+  });
+
+  elAiRunBtn.addEventListener("click", async () => {
+    if (!state.selectedTrackId) {
+      showToast("Select a track first", true);
+      return;
+    }
+    const mode = elAiMode.value;
+    const model = elAiModel.value;
+    const lang = elAiLang.value;
+    const seed = parseInt(elAiSeed.value, 10) || 777;
+    const prompt = elAiPrompt.value.trim();
+    const lyrics = elAiLyrics.value.trim();
+    const sb = state.selStart;
+    const eb = state.selEndBeat > 1.0 ? state.selEnd + 1 : state.selEnd;
+
+    const params = {
+      backend: "auto",
+      task_type: mode,
+      config_path: model,
+      vocal_language: lang,
+      instrumental: lang === "unknown" || !lyrics,
+    };
+    if (mode === "cover") {
+      params.audio_cover_strength = parseFloat(elAiStrength.value) || 0.45;
+    }
+    if (mode === "lego") {
+      params.track_name = elAiStem.value || "vocals";
+    }
+
+    const t0 = Date.now();
+    elAiRunBtn.disabled = true;
+    const timer = setInterval(() => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      elAiStatus.textContent = `Running ACE-Step ${mode} (${model})… ${s}s`;
+    }, 500);
+    elAiStatus.textContent = `Running ACE-Step ${mode} (${model})… 0s`;
+
+    try {
+      const res = await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/ai-layer`, {
+        method: "POST",
+        body: JSON.stringify({
+          start_bar: sb,
+          end_bar: eb,
+          prompt,
+          lyrics,
+          seed,
+          crossfade_ms: parseFloat(elCompXfade.value) || 25.0,
+          params,
+        }),
+      });
+      const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+      elAiStatus.textContent = `Done in ${elapsed}s (seed ${seed})`;
+      showToast(`ACE-Step ${mode} complete -> track "${res.track_id}" (${elapsed}s)`);
+      elAiSeed.value = String(seed + 1);
+      await refreshProject(true);
+      if (state.isPlaying) startPlayback(state.playheadSec);
+    } catch (err) {
+      elAiStatus.textContent = `Failed: ${err.message}`;
+    } finally {
+      clearInterval(timer);
+      elAiRunBtn.disabled = false;
+    }
   });
 
   document.getElementById("btn-undo").addEventListener("click", async () => {

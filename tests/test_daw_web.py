@@ -295,3 +295,109 @@ def test_daw_web_ingest_plan_and_explode_endpoints(tmp_path):
         srv.shutdown()
         srv.server_close()
         th.join(timeout=5)
+
+
+def test_comp_region_split_clip_and_ai_layer_endpoints(tmp_path):
+    import numpy as np
+
+    proj_dir = tmp_path / "comp-test.daw"
+    srv = create_server(
+        proj_dir,
+        host="127.0.0.1",
+        port=0,
+        registry=default_registry(),
+        init_if_missing=True,
+        name="Comp Test",
+        bpm=120.0,
+        key="Am",
+    )
+    host, port = srv.server_address
+    base_url = f"http://{host}:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Ingest two distinct 4-bar (8.0s @ 120 BPM) takes: 220 Hz (comp base) and 440 Hz (take B)
+        sr = 48000
+        t = np.arange(sr * 8, dtype=np.float32) / float(sr)
+        sig_a = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        sig_b = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        wav_a = tmp_path / "take_a.wav"
+        wav_b = tmp_path / "take_b.wav"
+        write_audio_file(wav_a, np.stack([sig_a, sig_a], axis=-1), sr)
+        write_audio_file(wav_b, np.stack([sig_b, sig_b], axis=-1), sr)
+
+        for fname, tid, wav_p in [("take_a.wav", "comp", wav_a), ("take_b.wav", "take_b", wav_b)]:
+            req = urllib.request.Request(
+                f"{base_url}/api/ingest?filename={fname}&track_id={tid}&role=other&start_bar=1&pin=0",
+                data=wav_p.read_bytes(),
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                assert resp.status == 201
+
+        # 1. Sub-beat comp from take_b into comp: bar 2 beat 3.0 .. bar 3 beat 3.0 (3.0s .. 5.0s)
+        status, raw, _ = _http_request(
+            f"{base_url}/api/tracks/comp/comp",
+            method="POST",
+            body={
+                "source_track_id": "take_b",
+                "start_bar": 2,
+                "start_beat": 3.0,
+                "end_bar": 3,
+                "end_beat": 3.0,
+                "crossfade_ms": 20.0,
+            },
+        )
+        assert status == 200
+        comp_resp = json.loads(raw)
+        assert comp_resp["take"]["adapter"] == "comp"
+
+        # Verify comp audio matches take_a outside [3s..5s] and take_b inside [3.2s..4.8s]
+        p = Project.open(proj_dir, registry=default_registry())
+        comp_audio = p.assemble_track_audio(p.data.get_track("comp"), 1, 5)
+        corr_before = float(np.corrcoef(comp_audio[: sr * 2, 0], sig_a[: sr * 2])[0, 1])
+        corr_mid_b = float(np.corrcoef(comp_audio[int(sr * 3.2) : int(sr * 4.8), 0], sig_b[int(sr * 3.2) : int(sr * 4.8)])[0, 1])
+        corr_after = float(np.corrcoef(comp_audio[sr * 6 :, 0], sig_a[sr * 6 :])[0, 1])
+        assert corr_before > 0.999
+        assert corr_mid_b > 0.999
+        assert corr_after > 0.999
+
+        # 2. Split comp clip at bar 3 -> two clips [1,3) and [3,5) both preserving multiple takes
+        status, raw, _ = _http_request(
+            f"{base_url}/api/tracks/comp/split",
+            method="POST",
+            body={"bar": 3},
+        )
+        assert status == 200
+        split_resp = json.loads(raw)
+        assert split_resp["left"]["start_bar"] == 1 and split_resp["left"]["end_bar"] == 3
+        assert split_resp["right"]["start_bar"] == 3 and split_resp["right"]["end_bar"] == 5
+        assert len(split_resp["left"]["takes"]) == 2
+        assert len(split_resp["right"]["takes"]) == 2
+
+        # 3. Undo restores single clip cleanly
+        status, _, _ = _http_request(f"{base_url}/api/undo", method="POST", body={"steps": 1})
+        assert status == 200
+
+        # 4. AI-layer endpoint creates a new muted cover track (using fast DSP backend in tests)
+        status, raw, _ = _http_request(
+            f"{base_url}/api/tracks/comp/ai-layer",
+            method="POST",
+            body={
+                "start_bar": 1,
+                "end_bar": 5,
+                "prompt": "playful punk",
+                "lyrics": "Olen paha kärpänen",
+                "seed": 123,
+                "params": {"backend": "dsp", "task_type": "cover"},
+            },
+        )
+        assert status == 200
+        ai_resp = json.loads(raw)
+        assert ai_resp["track_id"].startswith("cover_")
+        assert any(tr["id"] == ai_resp["track_id"] for tr in ai_resp["project"]["tracks"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)

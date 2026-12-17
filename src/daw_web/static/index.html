@@ -30,11 +30,16 @@
     </div>
 
     <div class="actions">
-      <div class="range-box" title="Selected half-open bar range [start, end)">
-        <span>Bars</span>
-        <input id="sel-start" type="number" min="1" value="1" />
+      <div class="range-box" title="Selected range [start, end)">
+        <span>Sel</span>
+        <input id="sel-start" type="number" min="1" value="1" title="Start bar" />
         <span>..</span>
-        <input id="sel-end" type="number" min="2" value="5" />
+        <input id="sel-end" type="number" min="2" value="5" title="End bar" />
+        <select id="snap-select" class="select-mini" title="Selection grid snap">
+          <option value="bar" selected>Bar</option>
+          <option value="beat">Beat</option>
+          <option value="half">½ Beat</option>
+        </select>
       </div>
       <div class="range-box" title="Timeline zoom (or Ctrl+Wheel)">
         <span>Zoom</span>
@@ -74,14 +79,100 @@
 
     <section class="drawer">
       <div class="drawer-tabs">
-        <button class="tab active" data-tab="piano-roll">Piano Roll</button>
+        <button class="tab active" data-tab="comp-ai">✂ Comp &amp; ACE-Step</button>
+        <button class="tab" data-tab="piano-roll">Piano Roll</button>
         <button class="tab" data-tab="chords">Master Chords</button>
         <button class="tab" data-tab="abc">ABC Plan</button>
         <div class="drawer-spacer"></div>
+        <span id="sel-readout" class="muted small"></span>
         <span id="active-track-label" class="muted small">No track selected</span>
       </div>
 
-      <div id="tab-piano-roll" class="tab-panel active">
+      <div id="tab-comp-ai" class="tab-panel active">
+        <div class="comp-ai-grid">
+          <div class="comp-box">
+            <div class="box-title">✂ Comping &amp; Clip Cutting</div>
+            <div class="form-row">
+              <label>Comp Target
+                <select id="comp-target" class="select-ctrl"></select>
+              </label>
+              <button id="btn-new-comp" class="btn btn-xs" title="Create a fresh Comp Master track">+ New Comp</button>
+            </div>
+            <div class="form-row">
+              <label>Crossfade (ms)
+                <input id="comp-xfade" type="number" min="0" max="500" step="5" value="25" class="num-mini" />
+              </label>
+              <label>Gain (dB)
+                <input id="comp-gain" type="number" min="-24" max="12" step="0.5" value="0" class="num-mini" />
+              </label>
+              <label class="inline-chk">
+                <input id="comp-pin" type="checkbox" /> Pin after comp
+              </label>
+            </div>
+            <div class="form-row">
+              <button id="btn-comp-copy" class="btn btn-primary" title="Copy selected range from active track into Comp Target">✂ Copy Selected Track → Target</button>
+              <button id="btn-split-clip" class="btn" title="Split active track clip at selection start bar">✂ Split Clip at Start Bar</button>
+            </div>
+            <p class="muted small comp-hint">
+              Tip: Select any bar or beat range (change <b>Snap</b> to Beat / ½ Beat for tight cuts like <i>"Splät!"</i>), press <b>S</b> to solo a take, then click <b>✂ → Comp</b> on that track row. <b>Ctrl+Z</b> undoes any cut.
+            </p>
+          </div>
+
+          <div class="ai-box">
+            <div class="box-title">✨ ACE-Step 1.5 (Repaint / Cover / Lego)</div>
+            <div class="form-row">
+              <label>Mode
+                <select id="ai-mode" class="select-ctrl">
+                  <option value="repaint" selected>Repaint (fix selected bars)</option>
+                  <option value="cover">Cover (new take track)</option>
+                  <option value="lego">Lego (add stem layer)</option>
+                </select>
+              </label>
+              <label>Model
+                <select id="ai-model" class="select-ctrl">
+                  <option value="acestep-v15-turbo" selected>turbo (fast, clean)</option>
+                  <option value="acestep-v15-xl-base">xl-base (4B, Lego)</option>
+                  <option value="acestep-v15-base">base (2B, Lego)</option>
+                </select>
+              </label>
+              <label>Lang
+                <select id="ai-lang" class="select-mini">
+                  <option value="fi" selected>fi</option>
+                  <option value="en">en</option>
+                  <option value="unknown">instr</option>
+                </select>
+              </label>
+              <label id="ai-strength-wrap" class="hidden">Strength
+                <input id="ai-strength" type="number" min="0.1" max="1.0" step="0.05" value="0.45" class="num-mini" />
+              </label>
+              <label id="ai-stem-wrap" class="hidden">Stem
+                <select id="ai-stem" class="select-mini">
+                  <option value="vocals">vocals</option>
+                  <option value="bass">bass</option>
+                  <option value="keyboard">keyboard</option>
+                  <option value="synth">synth</option>
+                  <option value="guitar">guitar</option>
+                  <option value="drums">drums</option>
+                </select>
+              </label>
+              <label>Seed
+                <input id="ai-seed" type="number" min="1" value="777" class="num-mini" />
+              </label>
+              <button id="btn-ai-rand-seed" class="btn btn-xs" title="Random seed">🎲</button>
+            </div>
+            <div class="ai-text-grid">
+              <textarea id="ai-prompt" class="code-box" rows="2" placeholder="Style prompt (e.g. cheeky Finnish comedy punk rock, Nordic male baritone vocals, punchy drums)"></textarea>
+              <textarea id="ai-lyrics" class="code-box" rows="2" placeholder="Lyrics for selected region (or leave empty for instrumental)"></textarea>
+            </div>
+            <div class="form-row">
+              <button id="btn-ai-run" class="btn btn-primary">✨ Run ACE-Step on Selected Range</button>
+              <span id="ai-status" class="muted small"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-piano-roll" class="tab-panel">
         <div class="panel-toolbar">
           <label>Note length
             <select id="pr-dur">

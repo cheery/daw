@@ -164,7 +164,8 @@ def _inpaint_ace_step(
 ) -> dict[str, Any]:
     with contextlib.redirect_stdout(sys.stderr):
         if importlib.util.find_spec("acestep.handler") is not None:
-            # ACE-Step 1.5 native handler + generate_music repaint API
+            # ACE-Step 1.5 native handler + generate_music (repaint / cover / lego / text2music)
+            import torch  # type: ignore
             from acestep.handler import AceStepHandler  # type: ignore
             from acestep.inference import GenerationConfig, GenerationParams, generate_music  # type: ignore
 
@@ -172,10 +173,47 @@ def _inpaint_ace_step(
                 params.get("project_root")
                 or (Path(__file__).resolve().parents[1] / ".venvs" / "repos" / "ACE-Step-1.5")
             )
-            config_path = str(params.get("config_path", "acestep-v15-turbo"))
+            task_type = str(params.get("task_type", "repaint")).strip().lower()
+            default_model = "acestep-v15-xl-base" if task_type in ("lego", "extract", "complete") else "acestep-v15-turbo"
+            config_path = str(params.get("config_path") or default_model)
+            is_turbo = "turbo" in config_path.lower()
+
             device = str(params.get("device", "auto"))
-            infer_step = int(params.get("infer_step", 8))
+            if device == "auto":
+                if torch.cuda.is_available():
+                    device = "cuda"
+                elif hasattr(torch, "xpu") and torch.xpu.is_available():
+                    device = "xpu"
+                else:
+                    device = "cpu"
+
+            default_steps = 8 if is_turbo else 50
+            infer_step = int(params.get("infer_step", params.get("inference_steps", default_steps)))
             guidance_scale = float(params.get("guidance_scale", 7.0))
+            shift = float(params.get("shift", 1.0))
+            use_adg = bool(params.get("use_adg", not is_turbo))
+            audio_cover_strength = float(params.get("audio_cover_strength", 0.55))
+            track_name = str(params.get("track_name", "")).strip().upper()
+            vocal_language = str(params.get("vocal_language", "fi" if lyrics.strip() else "unknown")).strip() or "unknown"
+            instrumental = bool(params.get("instrumental", not bool(lyrics.strip())))
+            if instrumental and not lyrics.strip():
+                lyrics = "[Instrumental]"
+                vocal_language = "unknown"
+
+            instruction = str(params.get("instruction", "")).strip()
+            if not instruction:
+                if task_type == "repaint":
+                    instruction = "Repaint the mask area based on the given conditions:"
+                elif task_type == "cover":
+                    instruction = "Generate audio semantic tokens based on the given conditions:"
+                elif task_type == "lego":
+                    instruction = (
+                        f"Generate the {track_name} track based on the audio context:"
+                        if track_name
+                        else "Generate the track based on the audio context:"
+                    )
+                else:
+                    instruction = "Fill the audio semantic mask based on the given conditions:"
 
             dit_handler = AceStepHandler()
             status_msg, ok = dit_handler.initialize_service(
@@ -188,18 +226,44 @@ def _inpaint_ace_step(
             if not ok:
                 raise RuntimeError(f"ACE-Step 1.5 initialize_service failed: {status_msg}")
 
-            gen_params = GenerationParams(
-                task_type="repaint",
-                src_audio=str(base_audio_path),
-                repainting_start=float(mask_start_sec),
-                repainting_end=float(mask_end_sec),
-                caption=prompt,
-                lyrics=lyrics,
-                inference_steps=infer_step,
-                guidance_scale=guidance_scale,
-                seed=int(seed),
-                thinking=False,
-            )
+            base_arr, base_sr = _read_stereo_f32(base_audio_path)
+            base_dur = float(len(base_arr)) / float(max(1, base_sr))
+
+            bpm_val = params.get("bpm")
+            bpm_int = int(round(float(bpm_val))) if bpm_val is not None else None
+            keyscale = str(params.get("keyscale", "") or "")
+            timesig = str(params.get("timesignature", "4") or "4")
+
+            gen_kwargs: dict[str, Any] = {
+                "task_type": task_type,
+                "instruction": instruction,
+                "caption": prompt,
+                "lyrics": lyrics,
+                "instrumental": instrumental,
+                "vocal_language": vocal_language,
+                "bpm": bpm_int,
+                "keyscale": keyscale,
+                "timesignature": timesig,
+                "duration": base_dur,
+                "inference_steps": infer_step,
+                "guidance_scale": guidance_scale,
+                "use_adg": use_adg if not is_turbo else False,
+                "shift": shift,
+                "seed": int(seed),
+                "thinking": False,
+            }
+            if task_type in ("repaint", "cover", "lego", "extract", "complete"):
+                gen_kwargs["src_audio"] = str(base_audio_path)
+            if task_type == "repaint":
+                gen_kwargs["repainting_start"] = float(mask_start_sec)
+                gen_kwargs["repainting_end"] = float(mask_end_sec)
+            elif task_type == "lego":
+                gen_kwargs["repainting_start"] = 0.0
+                gen_kwargs["repainting_end"] = base_dur
+            elif task_type == "cover":
+                gen_kwargs["audio_cover_strength"] = audio_cover_strength
+
+            gen_params = GenerationParams(**gen_kwargs)
             gen_cfg = GenerationConfig(
                 batch_size=1,
                 use_random_seed=False,
@@ -214,14 +278,16 @@ def _inpaint_ace_step(
                 save_dir=str(output_path.parent),
             )
             if not result.success or not result.audios:
-                raise RuntimeError(f"ACE-Step 1.5 repaint failed: {result.error or result.status_message}")
+                raise RuntimeError(f"ACE-Step 1.5 {task_type} failed: {result.error or result.status_message}")
             produced = Path(result.audios[0]["path"])
             if produced.resolve() != output_path.resolve():
                 shutil.copyfile(produced, output_path)
             return {
                 "backend": "ace_step",
                 "version": "1.5",
+                "task_type": task_type,
                 "config_path": config_path,
+                "device": device,
                 "infer_step": infer_step,
                 "seed": seed,
             }

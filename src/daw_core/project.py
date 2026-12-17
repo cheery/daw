@@ -1334,8 +1334,38 @@ class Project:
             mask_start = max(0.0, float(meta["mask_start_sec"]) - collar_sec)
             mask_end = min(ctx_dur_sec, float(meta["mask_end_sec"]) + collar_sec)
 
+            req_params = dict(params or {})
+            if "bpm" not in req_params and self.data.grid.tempo_events:
+                req_params["bpm"] = int(round(self.data.grid.tempo_events[0].bpm))
+            if "keyscale" not in req_params and self.data.grid.key:
+                k = self.data.grid.key
+                req_params["keyscale"] = f"{k[:-1]} minor" if k.endswith("m") and len(k) >= 2 else f"{k} major"
+            if "timesignature" not in req_params and self.data.grid.time_signatures:
+                req_params["timesignature"] = str(self.data.grid.time_signatures[0].numerator)
+
+            base_audio_path = ctx_audio["window_base"]
+            src_tid = req_params.pop("source_track_id", None)
+            if src_tid == "__active_mix__":
+                # Condition on the sum of all currently unmuted tracks (ideal for bottom-up `lego` layers)
+                ctx_sb, ctx_eb = int(meta["ctx_start_bar"]), int(meta["ctx_end_bar"])
+                ctx_n = int(meta["ctx_samples"])
+                tracks_audio = [
+                    (self.assemble_track_audio(t, ctx_sb, ctx_eb), t.mix)
+                    for t in self.data.tracks
+                    if t.id != track.id
+                ]
+                mixed_ctx = bounce_tracks(tracks_audio, ctx_n) if tracks_audio else np.zeros((ctx_n, 2), dtype=np.float32)
+                base_audio_path = tmp / "active_mix_context.wav"
+                write_audio_file(base_audio_path, mixed_ctx, self.data.sample_rate)
+            elif isinstance(src_tid, str) and src_tid.strip():
+                src_track = self.data.get_track(src_tid.strip())
+                ctx_sb, ctx_eb = int(meta["ctx_start_bar"]), int(meta["ctx_end_bar"])
+                src_arr = self.assemble_track_audio(src_track, ctx_sb, ctx_eb)
+                base_audio_path = tmp / f"src_{src_track.id}.wav"
+                write_audio_file(base_audio_path, src_arr, self.data.sample_rate)
+
             inpaint_req = InpaintRequest(
-                base_audio_path=ctx_audio["window_base"],
+                base_audio_path=base_audio_path,
                 mask_start_sec=mask_start,
                 mask_end_sec=mask_end,
                 sample_rate=self.data.sample_rate,
@@ -1343,7 +1373,7 @@ class Project:
                 lyrics=eff_lyrics,
                 identity=track.identity,
                 context_stems=sibling_stems,
-                params=dict(params or {}),
+                params=req_params,
                 seed=seed,
             )
             res = inpainter.inpaint(inpaint_req)
@@ -1436,6 +1466,246 @@ class Project:
         clip.active_take_id = take_id
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return clip
+
+    def split_clip(self, track_id: str, split_bar: int) -> tuple[Clip, Clip]:
+        """Split an existing clip strictly containing `split_bar` into left and right clips, preserving all takes."""
+        track = self.data.get_track(track_id)
+        clip = next((c for c in track.clips if c.start_bar < split_bar < c.end_bar), None)
+        if clip is None:
+            raise ValueError(f"No clip on track {track_id!r} strictly contains bar {split_bar}")
+        check_can_mutate_audio(track, clip.start_bar, clip.end_bar)
+
+        cs0, cs1 = self.beat_grid.bar_range_to_samples(clip.start_bar, clip.end_bar)
+        cut_sample = self.beat_grid.bar_range_duration_samples(clip.start_bar, split_bar)
+        total_len = cs1 - cs0
+        cut_sample = max(1, min(total_len - 1, cut_sample))
+
+        left_takes: list[str] = []
+        right_takes: list[str] = []
+        left_active = ""
+        right_active = ""
+
+        for old_tid in clip.takes:
+            old_take = self.data.takes[old_tid]
+            arr, _ = self.store.get_audio(old_take.artifact_sha256, old_take.artifact_ext)
+            arr = fit_to_samples(arr, total_len)
+            left_arr = arr[:cut_sample]
+            right_arr = arr[cut_sample:]
+
+            l_dig, l_ext = self.store.put_audio(left_arr, self.data.sample_rate)
+            r_dig, r_ext = self.store.put_audio(right_arr, self.data.sample_rate)
+            l_id = _new_id("take")
+            r_id = _new_id("take")
+            self.data.takes[l_id] = Take(
+                id=l_id,
+                artifact_sha256=l_dig,
+                artifact_ext=l_ext,
+                adapter=old_take.adapter,
+                params={**old_take.params, "_split_from": old_tid, "_split_side": "left"},
+                seed=old_take.seed,
+                deps_hash=old_take.deps_hash,
+                parent_take_id=old_tid,
+                created_at=_utc_now(),
+                metrics=compute_metrics(left_arr, self.data.sample_rate),
+            )
+            self.data.takes[r_id] = Take(
+                id=r_id,
+                artifact_sha256=r_dig,
+                artifact_ext=r_ext,
+                adapter=old_take.adapter,
+                params={**old_take.params, "_split_from": old_tid, "_split_side": "right"},
+                seed=old_take.seed,
+                deps_hash=old_take.deps_hash,
+                parent_take_id=old_tid,
+                created_at=_utc_now(),
+                metrics=compute_metrics(right_arr, self.data.sample_rate),
+            )
+            left_takes.append(l_id)
+            right_takes.append(r_id)
+            if old_tid == clip.active_take_id:
+                left_active = l_id
+                right_active = r_id
+
+        left_clip = Clip(
+            id=_new_id(f"clip-{track.id}"),
+            start_bar=clip.start_bar,
+            end_bar=split_bar,
+            active_take_id=left_active or left_takes[-1],
+            takes=left_takes,
+            stale=clip.stale,
+            stale_reasons=list(clip.stale_reasons),
+        )
+        right_clip = Clip(
+            id=_new_id(f"clip-{track.id}"),
+            start_bar=split_bar,
+            end_bar=clip.end_bar,
+            active_take_id=right_active or right_takes[-1],
+            takes=right_takes,
+            stale=clip.stale,
+            stale_reasons=list(clip.stale_reasons),
+        )
+        track.clips = [c for c in track.clips if c.id != clip.id] + [left_clip, right_clip]
+        track.clips.sort(key=lambda c: c.start_bar)
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        return left_clip, right_clip
+
+    def comp_region(
+        self,
+        target_track_id: str,
+        source_track_id: str,
+        start_bar: int,
+        end_bar: int,
+        *,
+        start_beat: float = 1.0,
+        end_beat: float = 1.0,
+        crossfade_ms: float = 25.0,
+        gain_db: float = 0.0,
+        pin: bool = False,
+    ) -> Take:
+        """Copy audio from `source_track_id` over [start_bar:start_beat, end_bar:end_beat) into `target_track_id` with smooth crossfade."""
+        target = self.data.get_track(target_track_id)
+        source = self.data.get_track(source_track_id)
+        if target.id == source.id:
+            raise ValueError("Source and target track must be different for comp_region")
+
+        t0 = self.beat_grid.bar_beat_to_tick(start_bar, start_beat)
+        t1 = self.beat_grid.bar_beat_to_tick(end_bar, end_beat)
+        if t1 <= t0:
+            raise ValueError(
+                f"Empty comp range: {start_bar}:{start_beat} .. {end_bar}:{end_beat}"
+            )
+
+        span_start_bar = start_bar
+        span_end_bar = end_bar if end_beat <= 1.0 else end_bar + 1
+        check_can_mutate_audio(target, span_start_bar, span_end_bar)
+
+        edit_s0 = int(round(self.beat_grid.tick_to_seconds(t0) * self.data.sample_rate))
+        edit_s1 = int(round(self.beat_grid.tick_to_seconds(t1) * self.data.sample_rate))
+        span_s0, span_s1 = self.beat_grid.bar_range_to_samples(span_start_bar, span_end_bar)
+        edit_s0 = max(span_s0, min(span_s1 - 1, edit_s0))
+        edit_s1 = max(edit_s0 + 1, min(span_s1, edit_s1))
+
+        src_span = self.assemble_track_audio(source, span_start_bar, span_end_bar)
+        patch = src_span[edit_s0 - span_s0 : edit_s1 - span_s0].copy()
+        if abs(gain_db) > 1e-6:
+            patch = np.clip(patch * float(10.0 ** (gain_db / 20.0)), -1.0, 1.0)
+
+        xf_samples = int(round((max(0.0, crossfade_ms) / 1000.0) * self.data.sample_rate))
+        take_meta = {
+            "source_track_id": source.id,
+            "source_track_name": source.name,
+            "comp_range": [
+                {"bar": start_bar, "beat": start_beat},
+                {"bar": end_bar, "beat": end_beat},
+            ],
+            "gain_db": gain_db,
+        }
+
+        # Exact bar-aligned region: delegate to _commit_region_patch (handles enclosing clip or new clip)
+        if start_beat == 1.0 and end_beat == 1.0:
+            overlapping = [c for c in target.clips if c.overlaps(span_start_bar, span_end_bar)]
+            enclosing = next((c for c in target.clips if c.start_bar <= span_start_bar and c.end_bar >= span_end_bar), None)
+            if enclosing is None and overlapping:
+                # Merge overlapping clips into one unified clip before splicing so partial overlaps never drop audio
+                u_start = min(span_start_bar, min(c.start_bar for c in overlapping))
+                u_end = max(span_end_bar, max(c.end_bar for c in overlapping))
+                base_u = self.assemble_track_audio(target, u_start, u_end)
+                u_s0, _ = self.beat_grid.bar_range_to_samples(u_start, u_end)
+                spliced_u = splice_region(
+                    base_u,
+                    patch,
+                    edit_s0 - u_s0,
+                    edit_s1 - u_s0,
+                    crossfade_samples=xf_samples,
+                )
+                target.clips = [c for c in target.clips if not c.overlaps(u_start, u_end)]
+                take = self._commit_region_patch(
+                    target,
+                    u_start,
+                    u_end,
+                    spliced_u,
+                    adapter="comp",
+                    take_params={**take_meta, "_spliced_bars": [span_start_bar, span_end_bar], "_crossfade_ms": crossfade_ms},
+                    seed=None,
+                    crossfade_ms=0.0,
+                )
+            else:
+                take = self._commit_region_patch(
+                    target,
+                    span_start_bar,
+                    span_end_bar,
+                    patch,
+                    adapter="comp",
+                    take_params=take_meta,
+                    seed=None,
+                    crossfade_ms=crossfade_ms,
+                )
+        else:
+            # Sub-bar (beat-precise) comp: splice directly into enclosing/union span on target track
+            overlapping = [c for c in target.clips if c.overlaps(span_start_bar, span_end_bar)]
+            enclosing = next((c for c in target.clips if c.start_bar <= span_start_bar and c.end_bar >= span_end_bar), None)
+            if enclosing is not None:
+                prev_take = self.data.takes[enclosing.active_take_id]
+                base_audio, _ = self.store.get_audio(prev_take.artifact_sha256, prev_take.artifact_ext)
+                clip_s0, clip_s1 = self.beat_grid.bar_range_to_samples(enclosing.start_bar, enclosing.end_bar)
+                base_audio = fit_to_samples(base_audio, clip_s1 - clip_s0)
+                spliced = splice_region(
+                    base_audio,
+                    patch,
+                    edit_s0 - clip_s0,
+                    edit_s1 - clip_s0,
+                    crossfade_samples=xf_samples,
+                )
+                digest, ext = self.store.put_audio(spliced, self.data.sample_rate)
+                deps_hash, deps_components = compute_region_deps(
+                    self.data, target, enclosing.start_bar, enclosing.end_bar, self.store
+                )
+                take_id = _new_id("take")
+                take = Take(
+                    id=take_id,
+                    artifact_sha256=digest,
+                    artifact_ext=ext,
+                    adapter="comp",
+                    params={**take_meta, "_crossfade_ms": crossfade_ms, "_deps_components": deps_components},
+                    seed=None,
+                    deps_hash=deps_hash,
+                    parent_take_id=prev_take.id,
+                    created_at=_utc_now(),
+                    metrics=compute_metrics(spliced, self.data.sample_rate),
+                )
+                self.data.takes[take_id] = take
+                enclosing.takes.append(take_id)
+                enclosing.active_take_id = take_id
+                enclosing.stale = False
+                enclosing.stale_reasons = []
+            else:
+                u_start = min(span_start_bar, min((c.start_bar for c in overlapping), default=span_start_bar))
+                u_end = max(span_end_bar, max((c.end_bar for c in overlapping), default=span_end_bar))
+                base_u = self.assemble_track_audio(target, u_start, u_end)
+                u_s0, _ = self.beat_grid.bar_range_to_samples(u_start, u_end)
+                spliced_u = splice_region(
+                    base_u,
+                    patch,
+                    edit_s0 - u_s0,
+                    edit_s1 - u_s0,
+                    crossfade_samples=xf_samples,
+                )
+                target.clips = [c for c in target.clips if not c.overlaps(u_start, u_end)]
+                take = self._commit_region_patch(
+                    target,
+                    u_start,
+                    u_end,
+                    spliced_u,
+                    adapter="comp",
+                    take_params={**take_meta, "_crossfade_ms": crossfade_ms},
+                    seed=None,
+                    crossfade_ms=0.0,
+                )
+
+        if pin:
+            self.set_pin(target.id, span_start_bar, span_end_bar, lock_audio=True, lock_symbolic=False)
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        return take
 
     # ── Assembly, Bounce & Projections ─────────────────────────────────
 
