@@ -90,7 +90,7 @@ def main() -> int:
                 vocal_language=lang,
                 duration=dur,
                 inference_steps=int(job.get("steps", 40)),
-                guidance_scale=float(job.get("guidance_scale", 6.0)),
+                guidance_scale=float(job.get("guidance_scale", 2.0)),
                 use_adg=True,
                 shift=1.0,
                 seed=int(job.get("seed", 42)),

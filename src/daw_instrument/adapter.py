@@ -21,6 +21,22 @@ _DEFAULT_PYTHON_CANDIDATES = (
     _REPO_ROOT / ".venvs" / "inpainter" / "bin" / "python",
     Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
 )
+_DEFAULT_LORA_CANDIDATES = (
+    _REPO_ROOT / "loras" / "stage1_super",
+    _REPO_ROOT / "loras" / "stage0_urmp",
+)
+
+
+def resolve_default_lora(explicit: Path | str | None = None) -> str | None:
+    if explicit is not None:
+        return str(explicit)
+    env_override = os.environ.get("SUPER_INSTRUMENT_LORA")
+    if env_override:
+        return env_override
+    for cand in _DEFAULT_LORA_CANDIDATES:
+        if (cand / "adapter_config.json").is_file():
+            return str(cand)
+    return None
 
 
 def resolve_super_instrument_python(explicit: Path | str | None = None) -> Path:
@@ -53,7 +69,7 @@ class SuperInstrumentAdapter:
         self.worker_manager = worker_manager or WorkerManager()
         self.python_executable = resolve_super_instrument_python(python_executable)
         self.worker_script = Path(worker_script) if worker_script is not None else _WORKER_SCRIPT
-        self.default_lora_path = str(default_lora_path) if default_lora_path is not None else None
+        self.default_lora_path = resolve_default_lora(default_lora_path)
         self.backend = backend
 
     def generate(self, req: GenerateRequest) -> RenderResult:
@@ -114,7 +130,7 @@ class SuperInstrumentAdapter:
                 "config_path": str(req.params.get("config_path", "acestep-v15-base")),
                 "device": str(req.params.get("device", "auto")),
                 "steps": int(req.params.get("steps", 40)),
-                "guidance_scale": float(req.params.get("guidance_scale", 6.0)),
+                "guidance_scale": float(req.params.get("guidance_scale", 2.0)),
                 "seed": seed,
             }
             resp = self.worker_manager.run_once(spec, payload)

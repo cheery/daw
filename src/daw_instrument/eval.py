@@ -72,7 +72,7 @@ def render_local_xpu_eval(
     config_path: str = "acestep-v15-base",
     device: str = "auto",
     steps: int = 40,
-    guidance_scale: float = 6.0,
+    guidance_scale: float = 2.0,
     seed: int = 1234,
 ) -> dict[str, Any]:
     """Run local ACE-Step 1.5 + optional LoRA inference on Intel Arc XPU and measure F0 pitch fidelity."""

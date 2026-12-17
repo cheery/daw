@@ -86,6 +86,12 @@
   const elAiStatus = document.getElementById("ai-status");
   const elPRCanvas = document.getElementById("piano-roll-canvas");
   const elPRDur = document.getElementById("pr-dur");
+  const elSiPreset = document.getElementById("si-preset");
+  const elSiCaption = document.getElementById("si-caption");
+  const elSiRef = document.getElementById("si-ref");
+  const elSiLora = document.getElementById("si-lora");
+  const elSiCfg = document.getElementById("si-cfg");
+  const elSiRenderBtn = document.getElementById("btn-render-super");
   const elChordsInput = document.getElementById("chords-input");
   const elAbcInput = document.getElementById("abc-input");
   const elToast = document.getElementById("toast");
@@ -1252,6 +1258,80 @@
     await refreshProject(false);
   });
 
+  if (elSiPreset) {
+    elSiPreset.addEventListener("change", () => {
+      if (elSiCaption) elSiCaption.value = elSiPreset.value;
+    });
+  }
+
+  async function loadLorasAndRefs() {
+    try {
+      const data = await api("/api/loras");
+      if (elSiLora && data.loras) {
+        elSiLora.innerHTML =
+          `<option value="">LoRA: Auto</option>` +
+          data.loras.map((l) => `<option value="${l.path}">${l.name}</option>`).join("");
+      }
+      if (elSiRef && data.refs) {
+        elSiRef.innerHTML =
+          `<option value="">Ref: Text only</option>` +
+          data.refs.map((r) => `<option value="${r.path}">Ref: ${r.name}</option>`).join("");
+      }
+    } catch (_) {}
+  }
+
+  if (elSiRenderBtn) {
+    elSiRenderBtn.addEventListener("click", async () => {
+      if (!state.selectedTrackId) {
+        showToast("Select a track first", true);
+        return;
+      }
+      const ppq = state.project.ppq || 960;
+      const sb = state.selStart;
+      const eb = state.selEndBeat > 1.0 ? state.selEnd + 1 : state.selEnd;
+      const t0 = (sb - 1) * ppq * 4;
+      const t1 = (eb - 1) * ppq * 4;
+      const regionNotes = (state.symbolic.notes || []).filter((n) => n.start_tick >= t0 && n.start_tick < t1);
+
+      elSiRenderBtn.disabled = true;
+      const startMs = Date.now();
+      showToast(`Saving ${regionNotes.length} notes & rendering Super-Instrument [${sb}..${eb})…`);
+      try {
+        await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/symbolic`, {
+          method: "POST",
+          body: JSON.stringify({ start_bar: sb, end_bar: eb, notes: regionNotes }),
+        });
+        const params = {
+          caption: (elSiCaption && elSiCaption.value.trim()) || "solo expressive musical instrument",
+          guidance_scale: parseFloat((elSiCfg && elSiCfg.value) || "2.0") || 2.0,
+          steps: 40,
+        };
+        if (elSiRef && elSiRef.value) params.reference_audio = elSiRef.value;
+        if (elSiLora && elSiLora.value) params.lora_path = elSiLora.value;
+        if (elAiLyrics && elAiLyrics.value.trim()) {
+          params.lyrics = elAiLyrics.value.trim();
+          params.vocal_language = (elAiLang && elAiLang.value) || "fi";
+        }
+        await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/render`, {
+          method: "POST",
+          body: JSON.stringify({
+            start_bar: sb,
+            end_bar: eb,
+            adapter: "super_instrument",
+            seed: Math.floor(1 + Math.random() * 99999),
+            params,
+          }),
+        });
+        const dt = ((Date.now() - startMs) / 1000).toFixed(1);
+        showToast(`Super-Instrument rendered in ${dt}s!`);
+        await refreshProject(true);
+        if (state.isPlaying) startPlayback(state.playheadSec);
+      } finally {
+        elSiRenderBtn.disabled = false;
+      }
+    });
+  }
+
   document.getElementById("btn-save-chords").addEventListener("click", async () => {
     const tokens = elChordsInput.value.trim().split(/\s+/).filter(Boolean);
     const chords = [];
@@ -1576,5 +1656,8 @@
     es.onerror = () => elSyncDot.classList.remove("live");
   }
 
-  refreshProject(true).then(connectSSE);
+  refreshProject(true).then(() => {
+    loadLorasAndRefs();
+    connectSSE();
+  });
 })();

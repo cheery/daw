@@ -65,9 +65,9 @@ image = (
         f"git clone --depth 1 https://github.com/ace-step/ACE-Step-1.5.git {ACESTEP_ROOT}",
         f"pip install --no-deps -e {ACESTEP_ROOT}",
     )
+    .env({"PYTHONPATH": f"/app/src:{ACESTEP_ROOT}", "HF_HOME": f"{VOL_MOUNT}/hf_cache"})
     .add_local_dir("src/daw_core", remote_path="/app/src/daw_core")
     .add_local_dir("src/daw_instrument", remote_path="/app/src/daw_instrument")
-    .env({"PYTHONPATH": f"/app/src:{ACESTEP_ROOT}", "HF_HOME": f"{VOL_MOUNT}/hf_cache"})
 )
 
 
@@ -147,6 +147,7 @@ def setup_assets(urmp_url: str = "", skip_urmp: bool = False) -> dict[str, Any]:
     print(f"[setup] base: ok={ok_base} {msg_base}", flush=True)
     if not ok_base:
         raise RuntimeError(f"acestep-v15-base download failed: {msg_base}")
+    vol.commit()
 
     urmp_dir = Path(VOL_MOUNT) / "urmp"
     extracted = 0
@@ -155,11 +156,23 @@ def setup_assets(urmp_url: str = "", skip_urmp: bool = False) -> dict[str, Any]:
         if len(existing_wavs) >= 20:
             print(f"[setup] URMP already present on Volume ({len(existing_wavs)} AuSep WAVs), skipping download.", flush=True)
             extracted = len(existing_wavs)
-        else:
-            dl_url = urmp_url.strip() or _resolve_dryad_urmp_download_url()
-            print(f"[setup] Streaming URMP solo audio + Notes_*.txt from {dl_url[:100]}...", flush=True)
-            extracted = _extract_urmp_audio_and_notes_from_stream(dl_url, urmp_dir)
+        elif urmp_url.strip():
+            print(f"[setup] Streaming URMP solo audio + Notes_*.txt from {urmp_url[:100]}...", flush=True)
+            extracted = _extract_urmp_audio_and_notes_from_stream(urmp_url.strip(), urmp_dir)
             print(f"[setup] Extracted {extracted} URMP audio/note files.", flush=True)
+        else:
+            from huggingface_hub import snapshot_download
+
+            urmp_dir.mkdir(parents=True, exist_ok=True)
+            print("[setup] Downloading unpacked URMP solo stems + Notes_*.txt from HuggingFace (Eredis02/URMP)...", flush=True)
+            snapshot_download(
+                repo_id="Eredis02/URMP",
+                repo_type="dataset",
+                local_dir=str(urmp_dir),
+                allow_patterns=["**/AuSep_*.wav", "**/Notes_*.txt", "**/F0s_*.txt", "**/*.mid"],
+            )
+            extracted = len(list(urmp_dir.rglob("AuSep_*.wav")))
+            print(f"[setup] Downloaded {extracted} URMP AuSep_*.wav solo stems.", flush=True)
 
     vol.commit()
     return {"checkpoints": str(ckpt_dir), "urmp_files": extracted}
@@ -184,7 +197,9 @@ def preprocess_urmp(
     import torch
     from acestep.handler import AceStepHandler
     from acestep.training.dataset_builder_modules.preprocess_context import build_context_latents
-    from acestep.training.dataset_builder_modules.preprocess_encoder import encode_lyrics, encode_text, run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_encoder import run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_lyrics import encode_lyrics
+    from acestep.training.dataset_builder_modules.preprocess_text import encode_text
     from daw_instrument.dataset import (
         build_disjoint_pairs,
         discover_urmp_stems,
@@ -438,16 +453,19 @@ def _render_eval_grid(
 )
 def train_lora(
     run_name: str = "stage0",
-    epochs: int = 50,
-    lr: float = 1e-4,
+    epochs: int = 20,
+    lr: float = 1.5e-4,
     rank: int = 16,
     alpha: int = 32,
-    grad_accum: int = 4,
+    batch_size: int = 8,
+    grad_accum: int = 2,
     cfg_dropout: float = 0.15,
-    eval_every: int = 15,
+    eval_every: int = 5,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with CFG dropout."""
+    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with mini-batching and CFG dropout."""
+    from concurrent.futures import ThreadPoolExecutor
+
     import soundfile as sf
     import torch
     import torch.nn.functional as F
@@ -510,11 +528,40 @@ def train_lora(
             _, cap = URMP_INSTRUMENTS.get(target_inst, (target_inst, match.caption))
             val_refs[target_inst] = (str(ref_wav), cap)
 
-    print(f"[train] Loaded {len(train_files)} train / {len(val_files)} val tensors. Eval instruments: {list(val_refs)}", flush=True)
+    print(
+        f"[train] Found {len(train_files)} train / {len(val_files)} val tensors. "
+        f"batch_size={batch_size}, grad_accum={grad_accum}. Eval instruments: {list(val_refs)}",
+        flush=True,
+    )
 
-    # Epoch 0 baseline ear-test BEFORE LoRA injection
+    # Fast parallel tensor load (and pack once into single .pt for instant future restarts)
+    packed_cache = tensor_root / "packed_cache.pt"
+    t_load0 = time.perf_counter()
+    if packed_cache.is_file():
+        print(f"[train] Loading packed tensor cache from {packed_cache}...", flush=True)
+        cached = torch.load(packed_cache, map_location="cpu", weights_only=False)
+        train_data, val_data = cached["train"], cached["val"]
+        print(f"[train] Loaded packed cache ({len(train_data)} train, {len(val_data)} val) in {time.perf_counter()-t_load0:.1f}s", flush=True)
+    else:
+        print(f"[train] Parallel-loading {len(train_files) + len(val_files)} .pt tensors (16 threads)...", flush=True)
+
+        def _load_one(p: Path) -> dict[str, Any]:
+            return torch.load(p, map_location="cpu", weights_only=False)
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            train_data = list(pool.map(_load_one, train_files))
+            val_data = list(pool.map(_load_one, val_files))
+        print(f"[train] Loaded {len(train_data)} train + {len(val_data)} val in {time.perf_counter()-t_load0:.1f}s. Saving packed cache...", flush=True)
+        torch.save({"train": train_data, "val": val_data}, packed_cache)
+        vol.commit()
+
+    # Epoch 0 baseline ear-test BEFORE LoRA injection (reuse if already generated)
     eval_history: dict[str, Any] = {}
-    eval_history["epoch_00"] = _render_eval_grid(dit, eval_dir, "epoch_00", val_refs)
+    if not (eval_dir / "epoch_00_vn.flac").is_file():
+        eval_history["epoch_00"] = _render_eval_grid(dit, eval_dir, "epoch_00", val_refs)
+        vol.commit()
+    else:
+        print("[train] epoch_00 baseline eval audio already exists on Volume, skipping re-render.", flush=True)
 
     # Freeze base model & inject PEFT LoRA into DiT decoder (100% compatible with AceStepHandler.load_lora!)
     model = dit.model
@@ -535,23 +582,50 @@ def train_lora(
 
     trainable = [p for p in model.decoder.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
-    total_opt_steps = max(1, (len(train_files) * epochs) // max(1, grad_accum))
+    batches_per_epoch = max(1, math.ceil(len(train_data) / batch_size))
+    total_opt_steps = max(1, (batches_per_epoch * epochs) // max(1, grad_accum))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
 
-    def _step_loss(sample: dict[str, Any], apply_cfg_drop: bool) -> torch.Tensor:
-        x0 = sample["target_latents"].unsqueeze(0).to(device=device, dtype=dtype)
-        ctx = sample["context_latents"].unsqueeze(0).to(device=device, dtype=dtype)
-        attn = sample["attention_mask"].unsqueeze(0).to(device=device, dtype=dtype)
-        enc_hs = sample["encoder_hidden_states"].unsqueeze(0).to(device=device, dtype=dtype)
-        enc_mask = sample["encoder_attention_mask"].unsqueeze(0).to(device=device, dtype=dtype)
+    def _collate(samples: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B = len(samples)
+        max_T = max(s["target_latents"].shape[0] for s in samples)
+        max_L = max(s["encoder_hidden_states"].shape[0] for s in samples)
+        D = samples[0]["encoder_hidden_states"].shape[1]
 
-        if apply_cfg_drop and random.random() < cfg_dropout:
-            enc_hs = null_emb.expand_as(enc_hs)
+        x0 = torch.zeros((B, max_T, 64), dtype=dtype)
+        ctx = torch.zeros((B, max_T, 128), dtype=dtype)
+        attn = torch.zeros((B, max_T), dtype=dtype)
+        enc_hs = torch.zeros((B, max_L, D), dtype=dtype)
+        enc_mask = torch.zeros((B, max_L), dtype=dtype)
+
+        for i, s in enumerate(samples):
+            t_len = s["target_latents"].shape[0]
+            l_len = s["encoder_hidden_states"].shape[0]
+            x0[i, :t_len] = s["target_latents"].to(dtype)
+            ctx[i, :t_len] = s["context_latents"].to(dtype)
+            attn[i, :t_len] = s["attention_mask"].to(dtype)
+            enc_hs[i, :l_len] = s["encoder_hidden_states"].to(dtype)
+            enc_mask[i, :l_len] = s["encoder_attention_mask"].to(dtype)
+
+        return (
+            x0.to(device, non_blocking=True),
+            ctx.to(device, non_blocking=True),
+            attn.to(device, non_blocking=True),
+            enc_hs.to(device, non_blocking=True),
+            enc_mask.to(device, non_blocking=True),
+        )
+
+    def _batch_loss(samples: list[dict[str, Any]], apply_cfg_drop: bool) -> torch.Tensor:
+        x0, ctx, attn, enc_hs, enc_mask = _collate(samples)
+        B = x0.shape[0]
+
+        if apply_cfg_drop and cfg_dropout > 0.0:
+            drop_mask = (torch.rand((B, 1, 1), device=device) < cfg_dropout)
+            enc_hs = torch.where(drop_mask, null_emb.expand_as(enc_hs), enc_hs)
 
         x1 = torch.randn_like(x0)
-        # Continuous logit-normal flow-matching timestep matching acestep-v15-base
-        t = torch.sigmoid(torch.randn((1,), device=device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3).to(dtype)
-        t_ = t.view(1, 1, 1)
+        t = torch.sigmoid(torch.randn((B,), device=device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3).to(dtype)
+        t_ = t.view(B, 1, 1)
         xt = t_ * x1 + (1.0 - t_) * x0
 
         with torch.autocast(device_type="cuda", dtype=dtype):
@@ -565,46 +639,59 @@ def train_lora(
                 context_latents=ctx,
             )[0]
             target_v = x1 - x0
-            loss = F.mse_loss(pred_v.float(), target_v.float())
+            sq_err = (pred_v.float() - target_v.float()) ** 2  # [B, T, 64]
+            mask3 = attn.float().unsqueeze(-1)
+            loss = (sq_err * mask3).sum() / (mask3.sum() * 64.0 + 1e-8)
         return loss
-
-    # Cache tensors in RAM (Stage 0 URMP is ~400-600 small .pt files -> <1.5 GB RAM!)
-    train_data = [torch.load(p, map_location="cpu", weights_only=False) for p in train_files]
-    val_data = [torch.load(p, map_location="cpu", weights_only=False) for p in val_files]
 
     t_train0 = time.perf_counter()
     loss_log: list[dict[str, float]] = []
 
     for epoch in range(1, epochs + 1):
+        t_ep0 = time.perf_counter()
         model.decoder.train()
         random.shuffle(train_data)
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
+        n_batches = 0
 
-        for step_idx, sample in enumerate(train_data, 1):
-            loss = _step_loss(sample, apply_cfg_drop=True)
+        for b_idx in range(0, len(train_data), batch_size):
+            batch_samples = train_data[b_idx : b_idx + batch_size]
+            loss = _batch_loss(batch_samples, apply_cfg_drop=True)
             (loss / float(grad_accum)).backward()
             running_loss += float(loss.item())
+            n_batches += 1
 
-            if step_idx % grad_accum == 0 or step_idx == len(train_data):
+            if n_batches % grad_accum == 0 or (b_idx + batch_size) >= len(train_data):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
-        avg_train = running_loss / max(1, len(train_data))
+            if n_batches % 50 == 0 or n_batches == 1:
+                print(
+                    f"  [epoch {epoch:02d}/{epochs:02d} batch {n_batches:03d}/{batches_per_epoch:03d}] "
+                    f"avg_loss={running_loss / n_batches:.4f} ({time.perf_counter()-t_ep0:.1f}s)",
+                    flush=True,
+                )
 
-        # Validation loss
+        avg_train = running_loss / max(1, n_batches)
+
+        # Validation loss (mini-batched)
         model.decoder.eval()
         val_loss = 0.0
+        val_batches = 0
         with torch.no_grad():
-            for vs in val_data:
-                val_loss += float(_step_loss(vs, apply_cfg_drop=False).item())
-        avg_val = val_loss / max(1, len(val_data))
+            for vb_idx in range(0, len(val_data), batch_size):
+                val_loss += float(_batch_loss(val_data[vb_idx : vb_idx + batch_size], apply_cfg_drop=False).item())
+                val_batches += 1
+        avg_val = val_loss / max(1, val_batches)
         cur_lr = float(optimizer.param_groups[0]["lr"])
-        loss_log.append({"epoch": epoch, "train_loss": round(avg_train, 5), "val_loss": round(avg_val, 5), "lr": cur_lr})
+        ep_sec = time.perf_counter() - t_ep0
+        loss_log.append({"epoch": epoch, "train_loss": round(avg_train, 5), "val_loss": round(avg_val, 5), "lr": cur_lr, "sec": round(ep_sec, 1)})
         print(
-            f"[epoch {epoch:03d}/{epochs:03d}] train={avg_train:.4f} val={avg_val:.4f} lr={cur_lr:.2e} ({time.perf_counter()-t_train0:.0f}s)",
+            f"[epoch {epoch:02d}/{epochs:02d}] train={avg_train:.4f} val={avg_val:.4f} lr={cur_lr:.2e} "
+            f"(ep={ep_sec:.1f}s total={time.perf_counter()-t_train0:.0f}s)",
             flush=True,
         )
 
@@ -623,6 +710,7 @@ def train_lora(
         "epochs": epochs,
         "rank": rank,
         "alpha": alpha,
+        "batch_size": batch_size,
         "train_samples": len(train_data),
         "val_samples": len(val_data),
         "final_adapter": str(final_adapter),

@@ -585,6 +585,19 @@ class DawWebApp:
             self._save_project(p)
             return {"report": rep, "project": self.get_project_payload()}
 
+    def list_loras(self) -> dict[str, Any]:
+        repo_root = Path(__file__).resolve().parents[2]
+        loras_root = repo_root / "loras"
+        loras: list[dict[str, str]] = []
+        refs: list[dict[str, str]] = []
+        if loras_root.is_dir():
+            for cfg in sorted(loras_root.rglob("adapter_config.json")):
+                d = cfg.parent
+                loras.append({"name": str(d.relative_to(loras_root)), "path": str(d.resolve())})
+            for ref in sorted(loras_root.rglob("ref_*.wav")):
+                refs.append({"name": ref.stem, "path": str(ref.resolve())})
+        return {"loras": loras, "refs": refs}
+
     def list_revisions(self) -> dict[str, Any]:
         with self._lock:
             return self._sync_from_disk().list_revisions()
@@ -699,6 +712,10 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
 
                 if path == "/api/project":
                     self._send_json(app.get_project_payload())
+                    return
+
+                if path == "/api/loras":
+                    self._send_json(app.list_loras())
                     return
 
                 if path == "/api/history":

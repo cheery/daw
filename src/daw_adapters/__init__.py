@@ -13,6 +13,7 @@ from .sfizz import SfizzAdapter, write_midi_file
 from .timbre_locker import TimbreLockerAdapter, resolve_timbre_python
 from .transcriber import TranscriberAdapter, resolve_transcriber_python
 from .yue2 import YuE2Adapter, resolve_yue2_python
+from daw_instrument.adapter import SuperInstrumentAdapter, resolve_default_lora, resolve_super_instrument_python
 
 DEFAULT_YUE2_PYTHON = resolve_yue2_python()
 
@@ -32,6 +33,13 @@ def default_registry(
     reg.register_generator(BuiltinSynthAdapter())
     reg.register_generator(SfizzAdapter())
     reg.register_generator(YuE2Adapter(worker_manager=wm, python_executable=resolve_yue2_python(yue2_python)))
+    reg.register_generator(
+        SuperInstrumentAdapter(
+            worker_manager=wm,
+            python_executable=resolve_super_instrument_python(inpainter_python),
+            default_lora_path=resolve_default_lora(),
+        )
+    )
     reg.register_analyzer(SeparatorAdapter(worker_manager=wm, python_executable=resolve_separator_python(separator_python)))
     reg.register_analyzer(
         TranscriberAdapter(worker_manager=wm, python_executable=resolve_transcriber_python(transcriber_python))
@@ -48,6 +56,7 @@ __all__ = [
     "InpainterAdapter",
     "SeparatorAdapter",
     "SfizzAdapter",
+    "SuperInstrumentAdapter",
     "TimbreLockerAdapter",
     "TranscriberAdapter",
     "YuE2Adapter",

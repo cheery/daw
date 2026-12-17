@@ -174,18 +174,35 @@
 
       <div id="tab-piano-roll" class="tab-panel">
         <div class="panel-toolbar">
-          <label>Note length
-            <select id="pr-dur">
+          <label>Note
+            <select id="pr-dur" class="select-mini">
               <option value="0.25">1/16</option>
               <option value="0.5">1/8</option>
-              <option value="1" selected>1/4 (1 beat)</option>
-              <option value="2">1/2 (2 beats)</option>
+              <option value="1" selected>1/4</option>
+              <option value="2">1/2</option>
               <option value="4">1 bar</option>
             </select>
           </label>
-          <span class="muted small">Click empty to add • Drag note to move • Drag right edge to resize • Right-click to delete</span>
-          <div class="drawer-spacer"></div>
-          <button id="btn-save-notes" class="btn btn-primary">Save Notes (Selected Bars)</button>
+          <select id="si-preset" class="select-mini" title="Super-Instrument Timbre Preset">
+            <option value="solo expressive acoustic violin, bowed strings only, clean studio recording">🎻 Violin</option>
+            <option value="solo rich resonant acoustic cello, bowed strings only, clean studio recording">🎻 Cello</option>
+            <option value="solo bright expressive brass trumpet, solo horn only, clean studio recording">🎺 Trumpet</option>
+            <option value="solo warm wooden clarinet, smooth woodwind only, clean studio recording">🎷 Clarinet</option>
+            <option value="solo expressive clean electric guitar melody, warm tone, guitar only, clean studio recording">🎸 Clean Guitar</option>
+            <option value="solo expressive Finnish singing voice, clear intimate human vocals only, a cappella">🎤 Finnish Vocals</option>
+          </select>
+          <input id="si-caption" type="text" class="select-ctrl" style="flex:1;min-width:140px;" value="solo expressive acoustic violin, bowed strings only, clean studio recording" title="Input 1: Timbre caption" />
+          <select id="si-ref" class="select-mini" title="Optional Input 1: Reference audio clip">
+            <option value="">Ref: Text only</option>
+          </select>
+          <select id="si-lora" class="select-mini" title="Super-Instrument LoRA adapter">
+            <option value="">LoRA: Auto</option>
+          </select>
+          <label>CFG
+            <input id="si-cfg" type="number" min="1.0" max="7.0" step="0.5" value="2.0" class="num-mini" style="width:46px;" title="Guidance scale (1.5-2.5 locks melody tightest)" />
+          </label>
+          <button id="btn-save-notes" class="btn">Save Notes</button>
+          <button id="btn-render-super" class="btn btn-primary" title="Save Piano Roll notes & render via Super-Instrument LoRA on local Arc XPU">🎻 Render Super-Inst</button>
         </div>
         <div class="piano-roll-wrap">
           <canvas id="piano-roll-canvas" height="230"></canvas>
