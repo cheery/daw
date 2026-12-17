@@ -95,6 +95,19 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--lyrics", default=None)
     c.add_argument("--cot", choices=["full", "melody", "off"], default=None)
 
+    c = sub.add_parser("explode", help="Split a mix into beat-aligned stems, symbolic lanes, and timbre anchors")
+    c.add_argument("project", type=Path)
+    c.add_argument("--audio", type=Path, default=None, help="External stereo mix file to explode")
+    c.add_argument("--source-track", default=None, help="Existing project track ID to explode")
+    c.add_argument("--start-bar", type=int, default=1)
+    c.add_argument("--end-bar", type=int, default=None)
+    c.add_argument("--separator-backend", default="auto", choices=["auto", "audio_separator", "demucs", "dsp"])
+    c.add_argument("--transcriber-backend", default="auto", choices=["auto", "basic_pitch", "sheetsage", "yourmt3", "dsp"])
+    c.add_argument("--no-warp", action="store_true")
+    c.add_argument("--no-transcribe", action="store_true")
+    c.add_argument("--update-chords", action="store_true")
+    c.add_argument("--keep-source-unmuted", action="store_true")
+
     c = sub.add_parser("bounce", help="Mix active takes to a stereo audio file")
     c.add_argument("project", type=Path)
     c.add_argument("--output", type=Path, default=None)
@@ -204,6 +217,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         proj.save()
         print(json.dumps(take.to_dict(), indent=2))
+    elif args.cmd == "explode":
+        report = proj.explode_mix(
+            audio_path=args.audio,
+            source_track_id=args.source_track,
+            start_bar=args.start_bar,
+            end_bar=args.end_bar,
+            separator_params={"backend": args.separator_backend},
+            transcriber_params={"backend": args.transcriber_backend},
+            warp_to_grid_enabled=not args.no_warp,
+            transcribe=not args.no_transcribe,
+            update_chords=args.update_chords,
+            mute_source_track=not args.keep_source_unmuted,
+        )
+        proj.save()
+        print(json.dumps(report, indent=2))
     elif args.cmd == "bounce":
         report = proj.bounce(
             output_path=args.output,

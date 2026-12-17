@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +10,14 @@ from typing import Any
 
 import numpy as np
 
-from .audio import bounce_tracks, compute_metrics, fit_to_samples, splice_region
+from .audio import (
+    bounce_tracks,
+    compute_metrics,
+    extract_timbre_anchor,
+    fit_to_samples,
+    splice_region,
+    warp_to_grid,
+)
 from .graph import (
     check_can_mutate_audio,
     check_can_mutate_symbolic,
@@ -19,7 +27,7 @@ from .graph import (
     recompute_staleness,
 )
 from .grid import BeatGrid, export_yue2_abc
-from .protocols import AdapterRegistry, GenerateRequest
+from .protocols import AdapterRegistry, AnalyzeRequest, GenerateRequest
 from .schema import (
     DEFAULT_PPQ,
     DEFAULT_SAMPLE_RATE,
@@ -49,6 +57,23 @@ def _utc_now() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def _subtract_bar_ranges(start_bar: int, end_bar: int, blocked: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return sorted half-open sub-ranges of [start_bar, end_bar) not covered by `blocked`."""
+    remaining: list[tuple[int, int]] = [(start_bar, end_bar)]
+    for b0, b1 in blocked:
+        nxt: list[tuple[int, int]] = []
+        for r0, r1 in remaining:
+            if b1 <= r0 or b0 >= r1:
+                nxt.append((r0, r1))
+                continue
+            if b0 > r0:
+                nxt.append((r0, b0))
+            if b1 < r1:
+                nxt.append((b1, r1))
+        remaining = nxt
+    return [(a, b) for a, b in remaining if b > a]
 
 
 class Project:
@@ -316,6 +341,307 @@ class Project:
         if pin:
             self.set_pin(track_id, start_bar, end_bar, lock_audio=True, lock_symbolic=False)
         return clip
+
+    # ── Mix Explosion (Separate -> Beat-Warp -> Transcribe -> Anchors) ─
+
+    def explode_mix(
+        self,
+        audio_path: Path | str | None = None,
+        *,
+        source_track_id: str | None = None,
+        start_bar: int = 1,
+        end_bar: int | None = None,
+        separator_adapter: str = "separator",
+        transcriber_adapter: str = "transcriber",
+        separator_params: dict[str, Any] | None = None,
+        transcriber_params: dict[str, Any] | None = None,
+        warp_to_grid_enabled: bool = True,
+        warp_backend: str = "auto",
+        transcribe: bool = True,
+        transcribe_drums: bool = False,
+        extract_anchors: bool = True,
+        anchor_sec: float = 9.0,
+        update_chords: bool = False,
+        mute_source_track: bool = True,
+        preserve_pinned_seed_bars: bool = True,
+        stem_roles: list[str] | None = None,
+        default_renderer_by_role: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Split a draft mix into beat-aligned stem tracks, symbolic lanes, and timbre anchors.
+
+        Automatically keeps audio-pinned regions (including pinned seed bars on matching roles)
+        completely untouched.
+        """
+        if audio_path is None and source_track_id is None:
+            raise ValueError("Provide either audio_path or source_track_id")
+
+        sep = self.registry.get_analyzer(separator_adapter)
+        trans = self.registry.get_analyzer(transcriber_adapter) if (warp_to_grid_enabled or transcribe or update_chords) else None
+
+        sep_params = dict(separator_params or {})
+        trans_params = dict(transcriber_params or {})
+        renderer_map = dict(default_renderer_by_role or {})
+
+        with tempfile.TemporaryDirectory(prefix="daw-explode-") as tmpdir:
+            tmp = Path(tmpdir)
+            if audio_path is not None:
+                mix_path = Path(audio_path)
+                mix_audio, _ = read_audio_file(mix_path, target_sr=self.data.sample_rate)
+                if end_bar is None:
+                    bar1_samples = self.beat_grid.bar_range_duration_samples(start_bar, start_bar + 1)
+                    n_bars = max(1, int(round(len(mix_audio) / max(1, bar1_samples))))
+                    end_bar = start_bar + n_bars
+            else:
+                assert source_track_id is not None
+                src_track = self.data.get_track(source_track_id)
+                if end_bar is None:
+                    if src_track.clips:
+                        end_bar = max(c.end_bar for c in src_track.clips)
+                    else:
+                        end_bar = self.total_bars()
+                mix_audio = self.assemble_track_audio(src_track, start_bar, end_bar)
+                mix_path = tmp / f"{source_track_id}.wav"
+                write_audio_file(mix_path, mix_audio, self.data.sample_rate)
+
+            if end_bar <= start_bar:
+                raise ValueError("explode_mix requires end_bar > start_bar")
+
+            target_samples = self.beat_grid.bar_range_duration_samples(start_bar, end_bar)
+            t0_mix = self.beat_grid.bar_to_tick(start_bar)
+
+            # 1. Measure beats (and optionally master chords) on the full mix so every stem shares one warp map
+            detected_bpm: float | None = None
+            detected_beats_sec: list[float] = []
+            target_beats_sec: list[float] | None = None
+            detected_chords: list[ChordEvent] = []
+
+            if trans is not None and (warp_to_grid_enabled or update_chords):
+                mix_tasks = ["beats"] + (["chords"] if update_chords else [])
+                mix_analysis = trans.analyze(
+                    AnalyzeRequest(
+                        audio_path=mix_path,
+                        tasks=mix_tasks,
+                        params={
+                            **trans_params,
+                            "role": "other",
+                            "beat_grid": self.beat_grid,
+                            "tick_offset": t0_mix,
+                        },
+                    )
+                )
+                detected_bpm = mix_analysis.bpm
+                detected_beats_sec = [float(b) for b in mix_analysis.metadata.get("beats_sec", [])]
+                detected_chords = list(mix_analysis.chords)
+
+                # Build target beat timestamps for [start_bar, end_bar)
+                t0_sec = self.beat_grid.tick_to_seconds(t0_mix)
+                grid_beats: list[float] = []
+                for bar in range(start_bar, end_bar):
+                    ts = self.beat_grid.time_signature_at_bar(bar)
+                    for beat_idx in range(1, ts.numerator + 1):
+                        bt = self.beat_grid.bar_beat_to_tick(bar, float(beat_idx))
+                        grid_beats.append(self.beat_grid.tick_to_seconds(bt) - t0_sec)
+                if len(detected_beats_sec) == len(grid_beats) and len(grid_beats) >= 2:
+                    # Use piecewise beat-map warping when detected beats align 1:1 with the target beat count
+                    # and are strictly monotonic.
+                    if all(b > a for a, b in zip(detected_beats_sec, detected_beats_sec[1:])):
+                        target_beats_sec = grid_beats
+
+            if update_chords and detected_chords:
+                t_start, t_end = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
+                valid_chords = [c for c in detected_chords if t_start <= c.tick < t_end]
+                if valid_chords:
+                    self.edit_chords(start_bar, end_bar, valid_chords)
+
+            # 2. Separate mix into stems
+            stems_dir = tmp / "stems"
+            sep_res = sep.analyze(
+                AnalyzeRequest(
+                    audio_path=mix_path,
+                    tasks=["stems"],
+                    params={
+                        **sep_params,
+                        "output_dir": str(stems_dir),
+                        **({"stems": list(stem_roles)} if stem_roles is not None else {}),
+                    },
+                )
+            )
+
+            # Collect pinned audio ranges by role across existing tracks so seed bars stay untouched
+            pinned_by_role: dict[str, list[tuple[int, int]]] = {}
+            if preserve_pinned_seed_bars:
+                for existing in self.data.tracks:
+                    if existing.id == source_track_id:
+                        continue
+                    for p in existing.pins:
+                        if p.lock_audio:
+                            pinned_by_role.setdefault(existing.role, []).append((p.start_bar, p.end_bar))
+
+            # 3. Beat-warp each stem, create/update tracks, extract timbre anchors, transcribe symbolic lanes
+            stems_report: dict[str, dict[str, Any]] = {}
+            for raw_role, stem_file in sorted(sep_res.stems.items()):
+                role = raw_role if raw_role in {"lead_vocal", "backing_vocal", "guitar", "bass", "drums", "keys", "synth", "strings", "brass", "other"} else "other"
+                track_id = role if role != source_track_id else f"{role}_stem"
+                if any(t.id == track_id for t in self.data.tracks):
+                    track = self.data.get_track(track_id)
+                else:
+                    display_name = role.replace("_", " ").title()
+                    track = self.add_track(
+                        track_id,
+                        display_name,
+                        role=role,
+                        adapter=renderer_map.get(role, "builtin_synth"),
+                    )
+
+                stem_audio, _ = read_audio_file(stem_file, target_sr=self.data.sample_rate)
+                if warp_to_grid_enabled:
+                    if target_beats_sec is not None:
+                        warped = warp_to_grid(
+                            stem_audio,
+                            self.data.sample_rate,
+                            source_beats_sec=detected_beats_sec,
+                            target_beats_sec=target_beats_sec,
+                            target_samples=target_samples,
+                            backend=warp_backend,
+                        )
+                    else:
+                        warped = warp_to_grid(
+                            stem_audio,
+                            self.data.sample_rate,
+                            target_samples=target_samples,
+                            backend=warp_backend,
+                        )
+                else:
+                    warped = fit_to_samples(stem_audio, target_samples)
+
+                # Determine unpinned audio bar sub-ranges
+                blocked_audio_set: set[tuple[int, int]] = {(p.start_bar, p.end_bar) for p in track.pins if p.lock_audio}
+                if preserve_pinned_seed_bars:
+                    blocked_audio_set.update(pinned_by_role.get(role, []))
+                blocked_audio = sorted(blocked_audio_set)
+                audio_ranges = _subtract_bar_ranges(start_bar, end_bar, blocked_audio)
+                skipped_bars = [
+                    [max(start_bar, b0), min(end_bar, b1)]
+                    for b0, b1 in blocked_audio
+                    if b0 < end_bar and b1 > start_bar
+                ]
+
+                mix_s0, _ = self.beat_grid.bar_range_to_samples(start_bar, end_bar)
+
+                # Extract timbre anchor (~8-10 s) unless track already has a pinned audio anchor
+                anchor_sha: str | None = track.identity.artifact_sha256
+                anchor_bars: list[int] | None = track.identity.anchor_range_bars
+                has_pinned_anchor = track.identity.type == "audio_anchor" and bool(track.pins)
+                if extract_anchors and not has_pinned_anchor and audio_ranges:
+                    # Prefer the longest unpinned audio sub-range for anchor extraction
+                    best_r0, best_r1 = max(audio_ranges, key=lambda r: r[1] - r[0])
+                    rs0, rs1 = self.beat_grid.bar_range_to_samples(best_r0, best_r1)
+                    anchor_src = warped[rs0 - mix_s0 : rs1 - mix_s0]
+                    anchor_audio, a0_sec, a1_sec = extract_timbre_anchor(
+                        anchor_src,
+                        self.data.sample_rate,
+                        target_sec=anchor_sec,
+                    )
+                    if len(anchor_audio) > 0:
+                        anchor_sha, _ = self.store.put_audio(anchor_audio, self.data.sample_rate)
+                        r0_tick = self.beat_grid.bar_to_tick(best_r0)
+                        r0_sec = self.beat_grid.tick_to_seconds(r0_tick)
+                        a_bar0, _ = self.beat_grid.tick_to_bar_beat(self.beat_grid.seconds_to_tick(r0_sec + a0_sec))
+                        a_bar1_tick = self.beat_grid.seconds_to_tick(r0_sec + a1_sec)
+                        a_bar1, a_beat1 = self.beat_grid.tick_to_bar_beat(a_bar1_tick)
+                        if a_beat1 > 1.001:
+                            a_bar1 += 1
+                        a_bar1 = min(best_r1, max(a_bar0 + 1, a_bar1))
+                        anchor_bars = [a_bar0, a_bar1]
+                        track.identity = TrackIdentity(
+                            type="audio_anchor",
+                            artifact_sha256=anchor_sha,
+                            anchor_range_bars=anchor_bars,
+                            prompt=track.identity.prompt or f"exploded {role} stem",
+                        )
+
+                # Transcribe warped stem into unpinned symbolic sub-ranges
+                notes_written = 0
+                should_transcribe = transcribe and trans is not None and (role != "drums" or transcribe_drums)
+                if should_transcribe and audio_ranges:
+                    warped_wav = tmp / f"warped-{track.id}.wav"
+                    write_audio_file(warped_wav, warped, self.data.sample_rate)
+                    stem_analysis = trans.analyze(
+                        AnalyzeRequest(
+                            audio_path=warped_wav,
+                            tasks=["notes"],
+                            params={
+                                **trans_params,
+                                "role": role,
+                                "beat_grid": self.beat_grid,
+                                "tick_offset": t0_mix,
+                                "note_id_prefix": track.id,
+                            },
+                        )
+                    )
+                    blocked_sym = [(p.start_bar, p.end_bar) for p in track.pins if p.lock_symbolic]
+                    sym_ranges = _subtract_bar_ranges(start_bar, end_bar, blocked_sym)
+                    for sr0, sr1 in sym_ranges:
+                        st0, st1 = self.beat_grid.bar_range_to_ticks(sr0, sr1)
+                        sub_notes = [n for n in stem_analysis.notes if st0 <= n.start_tick < st1]
+                        self.edit_symbolic(track.id, sr0, sr1, notes=sub_notes)
+                        notes_written += len(sub_notes)
+
+                # Create clips & takes for each unpinned audio sub-range (after identity & symbolic are finalized)
+                created_clips: list[dict[str, Any]] = []
+                for r0, r1 in audio_ranges:
+                    check_can_mutate_audio(track, r0, r1)
+                    rs0, rs1 = self.beat_grid.bar_range_to_samples(r0, r1)
+                    seg = fit_to_samples(warped[rs0 - mix_s0 : rs1 - mix_s0], rs1 - rs0)
+                    digest, ext = self.store.put_audio(seg, self.data.sample_rate)
+                    deps_hash, deps_components = compute_region_deps(self.data, track, r0, r1, self.store)
+                    take_id = _new_id("take")
+                    take = Take(
+                        id=take_id,
+                        artifact_sha256=digest,
+                        artifact_ext=ext,
+                        adapter=f"explode:{separator_adapter}",
+                        params={
+                            "source_track_id": source_track_id,
+                            "role": role,
+                            "warped": warp_to_grid_enabled,
+                            "detected_bpm": detected_bpm,
+                            "_deps_components": deps_components,
+                        },
+                        deps_hash=deps_hash,
+                        created_at=_utc_now(),
+                        metrics=compute_metrics(seg, self.data.sample_rate),
+                    )
+                    self.data.takes[take_id] = take
+                    clip = Clip(id=_new_id(f"clip-{track.id}"), start_bar=r0, end_bar=r1, active_take_id=take_id)
+                    track.clips = [c for c in track.clips if not c.overlaps(r0, r1)] + [clip]
+                    track.clips.sort(key=lambda c: c.start_bar)
+                    created_clips.append({"clip_id": clip.id, "take_id": take_id, "bars": [r0, r1]})
+
+                stems_report[track.id] = {
+                    "role": role,
+                    "clips": created_clips,
+                    "anchor_sha256": anchor_sha,
+                    "anchor_range_bars": anchor_bars,
+                    "notes_count": notes_written,
+                    "skipped_pinned_bars": skipped_bars,
+                }
+
+            muted_source = False
+            if source_track_id is not None and mute_source_track:
+                self.data.get_track(source_track_id).mix.mute = True
+                muted_source = True
+
+            self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+            return {
+                "bars": [start_bar, end_bar],
+                "source_track_id": source_track_id,
+                "muted_source": muted_source,
+                "detected_bpm": detected_bpm,
+                "warped": warp_to_grid_enabled,
+                "separator_metadata": sep_res.metadata,
+                "stems": stems_report,
+            }
 
     # ── Targeted Region Planning, Rendering & Splicing ─────────────────
 

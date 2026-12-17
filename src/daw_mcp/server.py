@@ -188,6 +188,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "explode_mix",
+        "description": "Split a draft mix (track or audio file) into beat-aligned stem tracks, symbolic lanes, and timbre anchors while preserving pinned seed bars.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "audio_path": {"type": "string"},
+                "source_track_id": {"type": "string"},
+                "start_bar": {"type": "integer", "minimum": 1, "default": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+                "separator_params": {"type": "object"},
+                "transcriber_params": {"type": "object"},
+                "warp_to_grid": {"type": "boolean", "default": True},
+                "transcribe": {"type": "boolean", "default": True},
+                "update_chords": {"type": "boolean", "default": False},
+                "mute_source_track": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
         "name": "bounce_mix",
         "description": "Render a beat-aligned stereo mix (and optional stems) for listening.",
         "inputSchema": {
@@ -384,6 +403,21 @@ class DawMCPServer:
             clip = p.select_take(args["track_id"], args["clip_id"], args["take_id"])
             p.save()
             return clip.to_dict()
+        if name == "explode_mix":
+            report = p.explode_mix(
+                audio_path=args.get("audio_path"),
+                source_track_id=args.get("source_track_id"),
+                start_bar=int(args.get("start_bar", 1)),
+                end_bar=int(args["end_bar"]) if args.get("end_bar") is not None else None,
+                separator_params=args.get("separator_params"),
+                transcriber_params=args.get("transcriber_params"),
+                warp_to_grid_enabled=bool(args.get("warp_to_grid", True)),
+                transcribe=bool(args.get("transcribe", True)),
+                update_chords=bool(args.get("update_chords", False)),
+                mute_source_track=bool(args.get("mute_source_track", True)),
+            )
+            p.save()
+            return report
         if name == "bounce_mix":
             return p.bounce(
                 start_bar=int(args.get("start_bar", 1)),

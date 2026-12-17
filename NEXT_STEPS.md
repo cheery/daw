@@ -27,11 +27,12 @@ PYTHONPATH=src pytest -v
 - [x] Add `action="plan"` support to `YuE2Adapter` (`YuE2Adapter.plan`, `Project.plan_region`, `Project.edit_abc`, CLI `plan`/`abc`, MCP `plan_region`/`edit_abc` + `daw://track/<id>/abc`, and `abc_artifact` staleness tracking) so `daw` can request a symbolic plan (`score.abc`) first, inspect/edit it in the Project Graph, and render audio in a separate step.
 - [x] Verify VRAM cleanup after `yue2_worker.py` exits so the next GPU worker always starts with full free VRAM (`pipe.close()` + `gc.collect()` before stdout flush; verified zero lingering processes and `allocated == 0` on XPU).
 
-### 2. Build the `Analyzer` Workers & `Project.explode_mix()`
-- [ ] **`workers/separator_worker.py` + `src/daw_adapters/separator.py`**: Wrap **BS-RoFormer** (via `audio-separator`) or **Demucs** in an isolated venv to split a stereo draft mix into stems (`lead_vocal`, `drums`, `bass`, `guitar`, `keys`, `other`).
-- [ ] **`workers/transcriber_worker.py` + `src/daw_adapters/transcriber.py`**: Wrap beat-tracking + **Basic Pitch** / **YourMT3+** (polyphonic stems) and **SheetSage2** (lead melody + chords).
-- [ ] **Beat-warping in `daw_core/audio.py`**: Add tempo/beat-map warping (`pyrubberband` with `ffmpeg` fallback) so drifting AI stems lock tightly to the master beat grid before slicing.
-- [ ] **`Project.explode_mix(...)`**: Split an extrapolated mix into beat-aligned tracks, transcribe each stem into its symbolic lane, extract an 8–10s timbre anchor clip (`TrackIdentity(type="audio_anchor", ...)`), and automatically keep pinned seed bars untouched.
+### 2. Build the `Analyzer` Workers & `Project.explode_mix()` ✅
+- [x] **`workers/separator_worker.py` + `src/daw_adapters/separator.py`**: Isolated worker & `SeparatorAdapter` wrapping **BS-RoFormer** (`audio-separator`) and **Demucs** (`htdemucs_6s`/`htdemucs`) via `SEPARATOR_PYTHON` (plus zero-ML `backend="dsp"` for offline/CPU tests) to split a stereo mix into canonical stems (`lead_vocal`, `drums`, `bass`, `guitar`, `keys`, `other`).
+- [x] **`workers/transcriber_worker.py` + `src/daw_adapters/transcriber.py`**: Isolated worker & `TranscriberAdapter` wrapping `librosa`/onset beat-tracking + **Basic Pitch** / **YourMT3+** / **SheetSage2** via `TRANSCRIBER_PYTHON` (plus zero-ML `backend="dsp"` for offline/CPU tests).
+- [x] **Beat-warping in `daw_core/audio.py`**: Added `time_stretch`, `warp_to_beat_map` (with uniform-segment coalescing), `warp_to_grid` (`pyrubberband` → `ffmpeg rubberband` → `ffmpeg atempo` → linear fallback), and `extract_timbre_anchor` so drifting AI stems lock tightly to the master beat grid.
+- [x] **`Project.explode_mix(...)` + CLI `explode` + MCP `explode_mix`**: Splits an extrapolated mix into beat-aligned tracks, transcribes each stem into its symbolic lane, extracts an 8–10s timbre anchor clip (`TrackIdentity(type="audio_anchor", ...)`), automatically preserves pinned seed bars untouched, and participates in `deps_hash` staleness tracking.
+  > **Note for Phase 1 GPU quality**: Install `audio-separator` (or `demucs`) into `.venvs/separator` and `basic-pitch`/`librosa` (or `sheetsage`/`yourmt3`) into `.venvs/transcriber` (or set `SEPARATOR_PYTHON` / `TRANSCRIBER_PYTHON`) to switch from `backend="dsp"` to neural separation & transcription without changing any `daw` code.
 
 ### 3. Build Local Edit & Identity-Locking Adapters
 - [ ] **`src/daw_adapters/sfizz.py`**: Deterministic MIDI → 48 kHz stereo FLAC renderer using `sfizz` (or `FluidSynth`) so any track can toggle to a fixed instrument bank with exact note control.
