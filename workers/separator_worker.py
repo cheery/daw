@@ -91,7 +91,7 @@ def _write_wav_pcm24(path: Path, audio: np.ndarray, sample_rate: int) -> None:
     arr = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
     if arr.ndim == 1:
         arr = np.stack([arr, arr], axis=-1)
-    scaled = np.clip(np.round(arr * 8388607.0), -8388608, 8388607).astype(np.int32)
+    scaled = np.clip(np.round(arr.astype(np.float64) * 8388608.0), -8388608, 8388607).astype(np.int32)
     raw = scaled.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as wf:

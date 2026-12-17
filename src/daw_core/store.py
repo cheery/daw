@@ -54,7 +54,7 @@ def _resample_linear(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
 
 def _write_wav_pcm24(path: Path, audio: np.ndarray, sample_rate: int) -> None:
     arr = _ensure_stereo_f32(audio)
-    scaled = np.clip(np.round(arr * 8388607.0), -8388608, 8388607).astype(np.int32)
+    scaled = np.clip(np.round(arr.astype(np.float64) * 8388608.0), -8388608, 8388607).astype(np.int32)
     # Pack 24-bit signed little-endian samples
     raw = scaled.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
     with wave.open(str(path), "wb") as wf:

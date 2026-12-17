@@ -1,4 +1,11 @@
 """daw-core: headless beat-synchronous hybrid generative DAW kernel."""
+from .audit import (
+    audio_sha256,
+    audit_phase1_edits,
+    measure_seam_click,
+    measure_timbre_continuity,
+    snapshot_bar_hashes,
+)
 from .grid import BeatGrid, export_yue2_abc, midi_to_abc_pitch
 from .project import Project
 from .protocols import (
@@ -77,6 +84,11 @@ __all__ = [
     "WorkerError",
     "WorkerManager",
     "WorkerSpec",
+    "audio_sha256",
+    "audit_phase1_edits",
     "export_yue2_abc",
+    "measure_seam_click",
+    "measure_timbre_continuity",
     "midi_to_abc_pitch",
+    "snapshot_bar_hashes",
 ]
