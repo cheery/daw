@@ -185,6 +185,29 @@ class YuE2Adapter:
 
     def generate(self, req: GenerateRequest) -> RenderResult:
         """Render stereo audio (optionally driven by a previously planned/edited ABC score)."""
+        save_raw_dir = req.params.get("save_raw_dir")
+        if save_raw_dir:
+            out_dir = Path(save_raw_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            spec, payload, meta = self._build_worker_job(req, action="generate", out_dir=out_dir)
+            resp = self.worker_manager.run_once(spec, payload)
+            audio, sr = read_audio_file(Path(resp["audio_path"]), target_sr=req.sample_rate)
+            return RenderResult(
+                audio=audio,
+                sample_rate=sr,
+                adapter=self.name,
+                params={
+                    "style": meta["style"],
+                    "cot": meta["cot"],
+                    "model": meta["model"],
+                    "truncated": resp.get("truncated"),
+                    "used_provided_abc": meta["used_provided_abc"],
+                    "raw_output_dir": str(out_dir),
+                },
+                seed=meta["seed"],
+                extra_artifacts={"abc": resp.get("abc"), "timing": resp.get("timing"), "audio_path": resp["audio_path"]},
+            )
+
         with tempfile.TemporaryDirectory(prefix="daw-yue2-") as tmpdir:
             out_dir = Path(tmpdir) / "run"
             spec, payload, meta = self._build_worker_job(req, action="generate", out_dir=out_dir)

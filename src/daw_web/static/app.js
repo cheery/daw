@@ -33,6 +33,8 @@
     buffers: new Map(), // trackId -> { key, buffer }
     activeNodes: new Map(), // trackId -> { source, gain, panner }
     isPlaying: false,
+    playbackGen: 0,
+    activeLoop: { enabled: false, start: 0, end: 0 },
     playheadSec: 0,
     playStartedAtCtx: 0,
     playStartOffsetSec: 0,
@@ -189,21 +191,30 @@
 
   async function startPlayback(fromSec = state.playheadSec) {
     if (!state.project) return;
+    const myGen = ++state.playbackGen;
+    stopAudioNodes();
+
     const ctx = ensureAudioCtx();
     if (ctx.state === "suspended") await ctx.resume();
-    stopAudioNodes();
+    if (myGen !== state.playbackGen) return;
 
     const loaded = await Promise.all(
       state.project.tracks.map(async (t) => [t, await loadTrackBuffer(t)])
     );
+    // Abort cleanly if Play/Pause/Stop/Seek was clicked while decoding buffers
+    if (myGen !== state.playbackGen) return;
 
-    const loopOn = elLoop.checked;
-    const loopStart = barToSec(state.selStart);
-    const loopEnd = Math.max(loopStart + 0.2, barToSec(state.selEnd));
+    // Belt-and-suspenders: ensure zero prior nodes remain active before starting new ones
+    stopAudioNodes();
+
     const totalDur = state.project.duration_sec || totalBarsCount() * barDurationSec();
+    const loopOn = elLoop.checked;
+    const loopStart = Math.max(0, Math.min(barToSec(state.selStart), Math.max(0, totalDur - 0.2)));
+    const loopEnd = Math.min(totalDur, Math.max(loopStart + 0.2, barToSec(state.selEnd)));
     let offset = Math.max(0, Math.min(fromSec, Math.max(0, totalDur - 0.05)));
     if (loopOn && (offset < loopStart || offset >= loopEnd)) offset = loopStart;
 
+    state.activeLoop = { enabled: loopOn, start: loopStart, end: loopEnd };
     const now = ctx.currentTime + 0.04;
     for (const [track, buffer] of loaded) {
       if (!buffer) continue;
@@ -211,7 +222,7 @@
       src.buffer = buffer;
       if (loopOn) {
         src.loop = true;
-        src.loopStart = loopStart;
+        src.loopStart = Math.min(loopStart, Math.max(0, buffer.duration - 0.05));
         src.loopEnd = Math.min(loopEnd, buffer.duration);
       }
       const gain = ctx.createGain();
@@ -229,17 +240,19 @@
     }
 
     state.isPlaying = true;
+    state.playheadSec = offset;
     state.playStartedAtCtx = now;
     state.playStartOffsetSec = offset;
 
     const tick = () => {
-      if (!state.isPlaying) return;
+      if (!state.isPlaying || myGen !== state.playbackGen) return;
       const elapsed = Math.max(0, ctx.currentTime - state.playStartedAtCtx);
       let cur = state.playStartOffsetSec + elapsed;
-      if (elLoop.checked) {
-        const ls = barToSec(state.selStart);
-        const le = Math.max(ls + 0.2, barToSec(state.selEnd));
-        if (cur >= le) cur = ls + ((cur - ls) % (le - ls));
+      if (state.activeLoop.enabled) {
+        const ls = state.activeLoop.start;
+        const le = state.activeLoop.end;
+        const span = Math.max(0.05, le - ls);
+        if (cur >= le) cur = ls + ((cur - ls) % span);
       } else if (cur >= totalDur) {
         stopPlayback(true);
         return;
@@ -255,12 +268,26 @@
   }
 
   function pausePlayback() {
-    if (!state.isPlaying) return;
+    state.playbackGen += 1;
+    if (state.isPlaying && state.audioCtx) {
+      const elapsed = Math.max(0, state.audioCtx.currentTime - state.playStartedAtCtx);
+      let cur = state.playStartOffsetSec + elapsed;
+      if (state.activeLoop.enabled) {
+        const span = Math.max(0.05, state.activeLoop.end - state.activeLoop.start);
+        if (cur >= state.activeLoop.end) cur = state.activeLoop.start + ((cur - state.activeLoop.start) % span);
+      }
+      state.playheadSec = cur;
+    }
     state.isPlaying = false;
     stopAudioNodes();
+    updateClockDisplay();
+    drawRuler();
+    drawAllTrackCanvases();
+    drawPianoRoll();
   }
 
   function stopPlayback(resetToStart = true) {
+    state.playbackGen += 1;
     state.isPlaying = false;
     stopAudioNodes();
     if (resetToStart) state.playheadSec = 0;
@@ -914,7 +941,12 @@
   }
 
   window.addEventListener("mouseup", () => {
+    const wasDraggingSelection = state.dragAnchorBar !== null;
     state.dragAnchorBar = null;
+    state.prDrag = null;
+    if (wasDraggingSelection && state.isPlaying && elLoop.checked) {
+      startPlayback(state.playheadSec);
+    }
   });
 
   async function refreshPeaks() {
@@ -1149,13 +1181,19 @@
   document.getElementById("btn-pause").addEventListener("click", () => pausePlayback());
   document.getElementById("btn-stop").addEventListener("click", () => stopPlayback(true));
 
+  elLoop.addEventListener("change", () => {
+    if (state.isPlaying) startPlayback(state.playheadSec);
+  });
+
   elSelStart.addEventListener("change", () => {
     state.selStart = parseInt(elSelStart.value, 10) || 1;
     syncSelectionInputs();
+    if (state.isPlaying && elLoop.checked) startPlayback(state.playheadSec);
   });
   elSelEnd.addEventListener("change", () => {
     state.selEnd = parseInt(elSelEnd.value, 10) || state.selStart + 1;
     syncSelectionInputs();
+    if (state.isPlaying && elLoop.checked) startPlayback(state.playheadSec);
   });
 
   document.getElementById("btn-undo").addEventListener("click", async () => {
