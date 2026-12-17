@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>daw — Hybrid Generative DAW</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">daw</span>
+      <span id="project-name" class="project-name">Loading…</span>
+      <span id="meta-pills" class="meta-pills"></span>
+      <span id="sync-dot" class="sync-dot" title="Live sync with project.json (CLI / MCP)"></span>
+    </div>
+
+    <div class="transport">
+      <button id="btn-play" class="btn btn-primary" title="Space">▶ Play</button>
+      <button id="btn-pause" class="btn">❚❚ Pause</button>
+      <button id="btn-stop" class="btn">■ Stop</button>
+      <label class="loop-toggle">
+        <input type="checkbox" id="chk-loop" />
+        <span>Loop sel</span>
+      </label>
+      <div class="clock">
+        <span id="clock-barbeat">1:1.0</span>
+        <span id="clock-sec" class="clock-sub">00:00.0</span>
+      </div>
+    </div>
+
+    <div class="actions">
+      <div class="range-box" title="Selected half-open bar range [start, end)">
+        <span>Bars</span>
+        <input id="sel-start" type="number" min="1" value="1" />
+        <span>..</span>
+        <input id="sel-end" type="number" min="2" value="5" />
+      </div>
+      <button id="btn-add-track" class="btn">+ Track</button>
+      <button id="btn-bounce" class="btn btn-accent">Bounce</button>
+    </div>
+  </header>
+
+  <div id="conflicts-banner" class="conflicts-banner hidden"></div>
+
+  <main class="workspace">
+    <section class="arrange">
+      <div class="ruler-row">
+        <div class="track-header-spacer">
+          <span class="muted">Tracks</span>
+          <span class="muted small">Drag timeline to select bars</span>
+        </div>
+        <div class="ruler-wrap">
+          <canvas id="ruler-canvas" height="54"></canvas>
+        </div>
+      </div>
+      <div id="tracks-container" class="tracks-container"></div>
+    </section>
+
+    <section class="drawer">
+      <div class="drawer-tabs">
+        <button class="tab active" data-tab="piano-roll">Piano Roll</button>
+        <button class="tab" data-tab="chords">Master Chords</button>
+        <button class="tab" data-tab="abc">ABC Plan</button>
+        <div class="drawer-spacer"></div>
+        <span id="active-track-label" class="muted small">No track selected</span>
+      </div>
+
+      <div id="tab-piano-roll" class="tab-panel active">
+        <div class="panel-toolbar">
+          <label>Note length
+            <select id="pr-dur">
+              <option value="0.25">1/16</option>
+              <option value="0.5">1/8</option>
+              <option value="1" selected>1/4 (1 beat)</option>
+              <option value="2">1/2 (2 beats)</option>
+              <option value="4">1 bar</option>
+            </select>
+          </label>
+          <span class="muted small">Click grid to add/delete note • Saves into selected bar range</span>
+          <div class="drawer-spacer"></div>
+          <button id="btn-save-notes" class="btn btn-primary">Save Notes (Selected Bars)</button>
+        </div>
+        <div class="piano-roll-wrap">
+          <canvas id="piano-roll-canvas" height="230"></canvas>
+        </div>
+      </div>
+
+      <div id="tab-chords" class="tab-panel">
+        <div class="panel-toolbar">
+          <span class="muted small">Format: <code>bar:Symbol</code> or <code>bar.beat:Symbol</code> (applied to selected bar range)</span>
+          <div class="drawer-spacer"></div>
+          <button id="btn-save-chords" class="btn btn-primary">Apply Chords</button>
+        </div>
+        <textarea id="chords-input" class="code-box" rows="4" placeholder="1:Gmaj7 2:Em7 3:Am7 4:D7"></textarea>
+      </div>
+
+      <div id="tab-abc" class="tab-panel">
+        <div class="panel-toolbar">
+          <span class="muted small">Stored <code>score.abc</code> for selected track (edits mark unpinned clips stale)</span>
+          <div class="drawer-spacer"></div>
+          <button id="btn-clear-abc" class="btn">Clear ABC</button>
+          <button id="btn-save-abc" class="btn btn-primary">Save ABC</button>
+        </div>
+        <textarea id="abc-input" class="code-box" rows="6" placeholder="No ABC plan stored for this track yet."></textarea>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

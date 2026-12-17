@@ -26,6 +26,14 @@ PYTHONPATH=src python3 -m daw_cli.main render demo.daw --track keys --start-bar 
 PYTHONPATH=src python3 -m daw_cli.main bounce demo.daw --stems
 ```
 
+### Running the lightweight browser UI (`daw-web`)
+
+```bash
+PYTHONPATH=src python3 -m daw_web.server --project /path/to/demo.daw --port 8765 --init-if-missing
+```
+
+Open `http://127.0.0.1:8765/` for WebAudio multitrack playback (live mute/solo/gain/pan), waveform peaks, drag-to-select bars, pin-lock overlays, A/B take switching, interactive piano roll, chord/ABC editors, and automatic SSE live sync when CLI or MCP modifies the same `.daw` project.
+
 ### Running the MCP server
 
 ```bash

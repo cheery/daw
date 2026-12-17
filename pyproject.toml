@@ -27,6 +27,7 @@ dev = [
 [project.scripts]
 daw = "daw_cli.main:main"
 daw-mcp = "daw_mcp.server:main"
+daw-web = "daw_web.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = [
@@ -34,6 +35,7 @@ packages = [
     "src/daw_adapters",
     "src/daw_cli",
     "src/daw_mcp",
+    "src/daw_web",
 ]
 
 [tool.pytest.ini_options]

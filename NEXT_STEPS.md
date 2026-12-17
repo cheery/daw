@@ -69,9 +69,9 @@ Executed the full 16-bar loop via [scripts/run_phase1_vertical_slice.py](./scrip
   ```
 
 ### 6. Decoupled Interactive Clients (Phase 3)
-- [ ] **Playback / Transport Client**: Lightweight real-time audio player tracking `daw-core` clips and active takes.
-- [ ] **GUI / Piano Roll Client**: Thin browser multitrack canvas (WebAudio + waveform/piano-roll/pin overlays talking to a small HTTP/WebSocket daemon over `daw-core`) or a scriptable bridge to REAPER / Ardour.
-- [ ] **Plugin Host Adapter**: Headless VST3 / LV2 / CLAP renderer implementing the `Generator` (and optional effect-chain) protocol.
+- [x] **Playback / Transport + Browser Multitrack GUI & Piano Roll (`src/daw_web/`)**: Zero-dependency Python HTTP/SSE daemon (`daw-web`) + browser WebAudio multitrack player (live mute/solo/gain/pan + loop + playhead), waveform peaks, diagonal-hatched pin overlays, A/B take selector, interactive piano roll, chord/ABC editors, and live auto-reload when CLI or MCP mutates the project on disk.
+- [ ] *(Deferred — build on demand)* **CLAP / VST3 / LV2 Plugin Host Adapter**: Create a headless plugin renderer implementing the `Generator` (and optional effect-chain) protocol when an external plugin instrument/FX is actually needed.
+- [ ] *(Optional)* Native desktop audio transport daemon or scriptable bridge to REAPER / Ardour.
 
 ---
 
