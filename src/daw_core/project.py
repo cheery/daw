@@ -14,6 +14,7 @@ from .graph import (
     check_can_mutate_audio,
     check_can_mutate_symbolic,
     compute_region_deps,
+    load_abc_score,
     load_symbolic_lane,
     recompute_staleness,
 )
@@ -232,6 +233,34 @@ class Project:
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return digest
 
+    def get_abc(self, track_id: str) -> str | None:
+        """Return the stored ABC score text for a track, or None if unset."""
+        track = self.data.get_track(track_id)
+        return load_abc_score(track, self.store)
+
+    def edit_abc(
+        self,
+        track_id: str,
+        abc_text: str | None,
+        *,
+        start_bar: int = 1,
+        end_bar: int | None = None,
+    ) -> str | None:
+        """Store or clear a track's ABC score artifact and recompute downstream staleness."""
+        track = self.data.get_track(track_id)
+        check_end = end_bar if end_bar is not None else max(self.total_bars(), start_bar + 1)
+        check_can_mutate_symbolic(track, start_bar, check_end)
+        if abc_text is None:
+            track.symbolic.abc_artifact = None
+            digest: str | None = None
+        else:
+            if not abc_text.strip():
+                raise ValueError("abc_text must be non-empty (pass None to clear)")
+            digest = self.store.put_text(abc_text, ext="abc")
+            track.symbolic.abc_artifact = digest
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        return digest
+
     # ── Seed Ingestion ─────────────────────────────────────────────────
 
     def ingest_audio_seed(
@@ -288,7 +317,83 @@ class Project:
             self.set_pin(track_id, start_bar, end_bar, lock_audio=True, lock_symbolic=False)
         return clip
 
-    # ── Targeted Region Rendering & Splicing ───────────────────────────
+    # ── Targeted Region Planning, Rendering & Splicing ─────────────────
+
+    def _build_generate_request(
+        self,
+        track: Track,
+        start_bar: int,
+        end_bar: int,
+        *,
+        params: dict[str, Any] | None = None,
+        seed: int | None = None,
+        abc: str | None = None,
+    ) -> GenerateRequest:
+        merged_params = {**track.default_renderer.params, **(params or {})}
+        t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
+        lane = load_symbolic_lane(track, self.store)
+        region_notes = [n for n in lane.notes if n.start_tick < t1 and n.end_tick > t0]
+        region_lyrics = [l for l in lane.lyrics if t0 <= l.start_tick < t1]
+        prior_chords = [c for c in self.data.grid.chords if c.tick <= t0]
+        region_chords = ([prior_chords[-1]] if prior_chords else []) + [
+            c for c in self.data.grid.chords if t0 < c.tick < t1
+        ]
+        duration_samples = self.beat_grid.bar_range_duration_samples(start_bar, end_bar)
+        return GenerateRequest(
+            track_id=track.id,
+            role=track.role,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            duration_samples=duration_samples,
+            sample_rate=self.data.sample_rate,
+            ppq=self.data.ppq,
+            grid=self.data.grid,
+            notes=region_notes,
+            lyrics=region_lyrics,
+            chords=region_chords,
+            identity=track.identity,
+            params=merged_params,
+            seed=seed,
+            abc=abc,
+        )
+
+    def plan_region(
+        self,
+        track_id: str,
+        start_bar: int,
+        end_bar: int,
+        *,
+        adapter: str | None = None,
+        params: dict[str, Any] | None = None,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Request a symbolic plan (e.g., score.abc) for a track without rendering audio yet."""
+        track = self.data.get_track(track_id)
+        check_can_mutate_symbolic(track, start_bar, end_bar)
+
+        adapter_name = adapter or track.default_renderer.adapter
+        gen = self.registry.get_generator(adapter_name)
+        plan_fn = getattr(gen, "plan", None)
+        if not callable(plan_fn):
+            raise TypeError(f"Adapter {adapter_name!r} does not support symbolic planning")
+
+        req = self._build_generate_request(track, start_bar, end_bar, params=params, seed=seed, abc=None)
+        plan_res = plan_fn(req)
+        digest: str | None = None
+        if plan_res.abc is not None and plan_res.abc.strip():
+            digest = self.store.put_text(plan_res.abc, ext="abc")
+            track.symbolic.abc_artifact = digest
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        return {
+            "track_id": track.id,
+            "bars": [start_bar, end_bar],
+            "adapter": plan_res.adapter,
+            "abc_artifact": digest,
+            "abc": plan_res.abc,
+            "truncated": bool(plan_res.truncated),
+            "seed": plan_res.seed,
+            "params": dict(plan_res.params),
+        }
 
     def render_region(
         self,
@@ -307,36 +412,17 @@ class Project:
 
         adapter_name = adapter or track.default_renderer.adapter
         gen = self.registry.get_generator(adapter_name)
-        merged_params = {**track.default_renderer.params, **(params or {})}
 
-        t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
-        lane = load_symbolic_lane(track, self.store)
-        region_notes = [n for n in lane.notes if n.start_tick < t1 and n.end_tick > t0]
-        region_lyrics = [l for l in lane.lyrics if t0 <= l.start_tick < t1]
-        prior_chords = [c for c in self.data.grid.chords if c.tick <= t0]
-        region_chords = ([prior_chords[-1]] if prior_chords else []) + [
-            c for c in self.data.grid.chords if t0 < c.tick < t1
-        ]
-        duration_samples = self.beat_grid.bar_range_duration_samples(start_bar, end_bar)
-
-        req = GenerateRequest(
-            track_id=track.id,
-            role=track.role,
-            start_bar=start_bar,
-            end_bar=end_bar,
-            duration_samples=duration_samples,
-            sample_rate=self.data.sample_rate,
-            ppq=self.data.ppq,
-            grid=self.data.grid,
-            notes=region_notes,
-            lyrics=region_lyrics,
-            chords=region_chords,
-            identity=track.identity,
-            params=merged_params,
-            seed=seed,
-        )
+        stored_abc = load_abc_score(track, self.store)
+        req = self._build_generate_request(track, start_bar, end_bar, params=params, seed=seed, abc=stored_abc)
+        duration_samples = req.duration_samples
         res = gen.generate(req)
         patch_audio = fit_to_samples(res.audio, duration_samples)
+
+        extra_take_params: dict[str, Any] = {}
+        rendered_abc = res.extra_artifacts.get("abc")
+        if isinstance(rendered_abc, str) and rendered_abc.strip():
+            extra_take_params["_abc_artifact"] = self.store.put_text(rendered_abc, ext="abc")
 
         # Check if [start_bar, end_bar) falls strictly inside an existing single clip -> splice non-destructively!
         enclosing = next((c for c in track.clips if c.start_bar <= start_bar and c.end_bar >= end_bar), None)
@@ -365,6 +451,7 @@ class Project:
                 adapter=res.adapter,
                 params={
                     **res.params,
+                    **extra_take_params,
                     "_spliced_bars": [start_bar, end_bar],
                     "_crossfade_ms": crossfade_ms,
                     "_deps_components": deps_components,
@@ -393,7 +480,7 @@ class Project:
             artifact_sha256=digest,
             artifact_ext=ext,
             adapter=res.adapter,
-            params={**res.params, "_deps_components": deps_components},
+            params={**res.params, **extra_take_params, "_deps_components": deps_components},
             seed=res.seed,
             deps_hash=deps_hash,
             parent_take_id=parent_id,
@@ -523,6 +610,7 @@ class Project:
                     "role": t.role,
                     "renderer": t.default_renderer.adapter,
                     "identity_type": t.identity.type,
+                    "abc_artifact": t.symbolic.abc_artifact,
                     "pins": [p.to_dict() for p in t.pins],
                     "clips": [
                         {

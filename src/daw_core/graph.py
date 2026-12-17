@@ -40,6 +40,12 @@ def load_symbolic_lane(track: Track, store: ArtifactStore) -> SymbolicLane:
     return SymbolicLane.from_dict(store.get_json(track.symbolic.notes_artifact))
 
 
+def load_abc_score(track: Track, store: ArtifactStore) -> str | None:
+    if not track.symbolic.abc_artifact:
+        return None
+    return store.get_text(track.symbolic.abc_artifact, ext="abc")
+
+
 def compute_region_deps(
     project: ProjectData,
     track: Track,
@@ -68,7 +74,11 @@ def compute_region_deps(
     lane = load_symbolic_lane(track, store)
     notes_slice = [n.to_dict() for n in lane.notes if n.start_tick < t1 and n.end_tick > t0]
     lyrics_slice = [l.to_dict() for l in lane.lyrics if t0 <= l.start_tick < t1]
-    symbolic_slice = {"notes": notes_slice, "lyrics": lyrics_slice}
+    symbolic_slice = {
+        "notes": notes_slice,
+        "lyrics": lyrics_slice,
+        "abc_artifact": track.symbolic.abc_artifact,
+    }
 
     components = {
         "grid": sha256_bytes(canonical_json_bytes(grid_slice))[:16],

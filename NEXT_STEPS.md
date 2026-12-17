@@ -15,8 +15,8 @@ PYTHONPATH=src pytest -v
 
 ## Ordered Roadmap for Upcoming Sessions
 
-### 1. Verify `YuE2Adapter` on Local GPU
-- [ ] Run a live GPU smoke test against the existing `/home/henri/YuE/.venv` environment:
+### 1. Verify `YuE2Adapter` on Local GPU ✅
+- [x] Run a live GPU smoke test against the local YuE2 environment (verified on Intel Arc XPU via `/home/henri/miniforge3/envs/YuE/bin/python3`; `resolve_yue2_python()` auto-detects installed `yue2` envs and still honors `YUE2_PYTHON`):
   ```bash
   cd /home/henri/daw
   PYTHONPATH=src python3 -m daw_cli.main init /tmp/yue2-smoke.daw --name "YuE2 Smoke" --bpm 96 --key G
@@ -24,8 +24,8 @@ PYTHONPATH=src pytest -v
   PYTHONPATH=src python3 -m daw_cli.main chords /tmp/yue2-smoke.daw --start-bar 1 --end-bar 5 --spec "1:Gmaj7 2:Em7 3:Am7 4:D7"
   PYTHONPATH=src python3 -m daw_cli.main render /tmp/yue2-smoke.daw --track mix --start-bar 1 --end-bar 5
   ```
-- [ ] Add `action="plan"` support to `YuE2Adapter` so `daw` can request a symbolic plan (`score.abc`) first, inspect/edit it in the Project Graph, and render audio in a separate step.
-- [ ] Verify VRAM cleanup after `yue2_worker.py` exits so the next GPU worker always starts with full free VRAM.
+- [x] Add `action="plan"` support to `YuE2Adapter` (`YuE2Adapter.plan`, `Project.plan_region`, `Project.edit_abc`, CLI `plan`/`abc`, MCP `plan_region`/`edit_abc` + `daw://track/<id>/abc`, and `abc_artifact` staleness tracking) so `daw` can request a symbolic plan (`score.abc`) first, inspect/edit it in the Project Graph, and render audio in a separate step.
+- [x] Verify VRAM cleanup after `yue2_worker.py` exits so the next GPU worker always starts with full free VRAM (`pipe.close()` + `gc.collect()` before stdout flush; verified zero lingering processes and `allocated == 0` on XPU).
 
 ### 2. Build the `Analyzer` Workers & `Project.explode_mix()`
 - [ ] **`workers/separator_worker.py` + `src/daw_adapters/separator.py`**: Wrap **BS-RoFormer** (via `audio-separator`) or **Demucs** in an isolated venv to split a stereo draft mix into stems (`lead_vocal`, `drums`, `bass`, `guitar`, `keys`, `other`).

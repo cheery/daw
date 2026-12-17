@@ -1,16 +1,15 @@
 """Pluggable adapters for daw-core."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from daw_core.protocols import AdapterRegistry
 from daw_core.worker import WorkerManager
 
 from .builtin_synth import BuiltinSynthAdapter
-from .yue2 import YuE2Adapter
+from .yue2 import YuE2Adapter, resolve_yue2_python
 
-DEFAULT_YUE2_PYTHON = Path(os.environ.get("YUE2_PYTHON", "/home/henri/YuE/.venv/bin/python"))
+DEFAULT_YUE2_PYTHON = resolve_yue2_python()
 
 
 def default_registry(
@@ -22,8 +21,8 @@ def default_registry(
     wm = worker_manager or WorkerManager()
     reg = AdapterRegistry()
     reg.register_generator(BuiltinSynthAdapter())
-    reg.register_generator(YuE2Adapter(worker_manager=wm, python_executable=yue2_python or DEFAULT_YUE2_PYTHON))
+    reg.register_generator(YuE2Adapter(worker_manager=wm, python_executable=resolve_yue2_python(yue2_python)))
     return reg
 
 
-__all__ = ["BuiltinSynthAdapter", "YuE2Adapter", "default_registry"]
+__all__ = ["BuiltinSynthAdapter", "YuE2Adapter", "default_registry", "resolve_yue2_python"]

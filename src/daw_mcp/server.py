@@ -10,7 +10,7 @@ from typing import Any
 
 from daw_adapters import default_registry
 from daw_core import ChordEvent, LyricEvent, NoteEvent, Project
-from daw_core.graph import load_symbolic_lane
+from daw_core.graph import load_abc_score, load_symbolic_lane
 from daw_core.schema import DawError
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -129,6 +129,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "plan_region",
+        "description": "Request a symbolic ABC plan (score.abc) for a track without rendering audio yet.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["track_id", "start_bar", "end_bar"],
+            "properties": {
+                "track_id": {"type": "string"},
+                "start_bar": {"type": "integer", "minimum": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+                "adapter": {"type": "string"},
+                "seed": {"type": "integer"},
+                "params": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "edit_abc",
+        "description": "Store, replace, or clear (null) a track's ABC score artifact (respects symbolic pins).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["track_id", "abc"],
+            "properties": {
+                "track_id": {"type": "string"},
+                "abc": {"type": ["string", "null"]},
+                "start_bar": {"type": "integer", "minimum": 1, "default": 1},
+                "end_bar": {"type": "integer", "minimum": 2},
+            },
+        },
+    },
+    {
         "name": "render_region",
         "description": "Render [start_bar, end_bar) on a track using its adapter (refuses audio-pinned regions).",
         "inputSchema": {
@@ -140,6 +170,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "end_bar": {"type": "integer", "minimum": 2},
                 "adapter": {"type": "string"},
                 "seed": {"type": "integer"},
+                "params": {"type": "object"},
             },
         },
     },
@@ -214,6 +245,14 @@ class DawMCPServer:
                     "description": f"Notes and lyrics for track {track.id}.",
                 }
             )
+            resources.append(
+                {
+                    "uri": f"daw://track/{track.id}/abc",
+                    "name": f"Track {track.name} ABC Score",
+                    "mimeType": "text/plain",
+                    "description": f"Stored ABC score plan for track {track.id} (empty if unset).",
+                }
+            )
         return resources
 
     def _read_resource(self, uri: str) -> dict[str, Any]:
@@ -233,6 +272,15 @@ class DawMCPServer:
             return {
                 "contents": [
                     {"uri": uri, "mimeType": "application/json", "text": json.dumps(lane.to_dict(), indent=2)}
+                ]
+            }
+        if uri.startswith("daw://track/") and uri.endswith("/abc"):
+            track_id = uri[len("daw://track/") : -len("/abc")]
+            track = self.project.data.get_track(track_id)
+            abc_text = load_abc_score(track, self.project.store) or ""
+            return {
+                "contents": [
+                    {"uri": uri, "mimeType": "text/plain", "text": abc_text}
                 ]
             }
         raise KeyError(f"Unknown resource URI: {uri!r}")
@@ -301,12 +349,33 @@ class DawMCPServer:
             )
             p.save()
             return {"notes_artifact": digest, "status": p.status()}
+        if name == "plan_region":
+            plan_out = p.plan_region(
+                args["track_id"],
+                int(args["start_bar"]),
+                int(args["end_bar"]),
+                adapter=args.get("adapter"),
+                params=args.get("params"),
+                seed=args.get("seed"),
+            )
+            p.save()
+            return plan_out
+        if name == "edit_abc":
+            digest = p.edit_abc(
+                args["track_id"],
+                args["abc"],
+                start_bar=int(args.get("start_bar", 1)),
+                end_bar=int(args["end_bar"]) if args.get("end_bar") is not None else None,
+            )
+            p.save()
+            return {"track_id": args["track_id"], "abc_artifact": digest, "status": p.status()}
         if name == "render_region":
             take = p.render_region(
                 args["track_id"],
                 int(args["start_bar"]),
                 int(args["end_bar"]),
                 adapter=args.get("adapter"),
+                params=args.get("params"),
                 seed=args.get("seed"),
             )
             p.save()

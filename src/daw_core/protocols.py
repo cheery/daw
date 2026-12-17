@@ -21,6 +21,16 @@ class RenderResult:
 
 
 @dataclass
+class PlanResult:
+    abc: str | None
+    adapter: str
+    params: dict[str, Any] = field(default_factory=dict)
+    seed: int | None = None
+    truncated: bool = False
+    extra_artifacts: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class GenerateRequest:
     track_id: str
     role: str
@@ -93,6 +103,13 @@ class Generator(Protocol):
     requires_gpu: bool
 
     def generate(self, req: GenerateRequest) -> RenderResult: ...
+
+
+class Planner(Protocol):
+    name: str
+    requires_gpu: bool
+
+    def plan(self, req: GenerateRequest) -> PlanResult: ...
 
 
 class Inpainter(Protocol):

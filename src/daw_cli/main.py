@@ -67,6 +67,23 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--end-bar", type=int, required=True)
     c.add_argument("--spec", required=True)
 
+    c = sub.add_parser("plan", help="Request a symbolic plan (score.abc) for a track without rendering audio")
+    c.add_argument("project", type=Path)
+    c.add_argument("--track", required=True)
+    c.add_argument("--start-bar", type=int, required=True)
+    c.add_argument("--end-bar", type=int, required=True)
+    c.add_argument("--adapter", default=None)
+    c.add_argument("--seed", type=int, default=None)
+    c.add_argument("--style", default=None)
+    c.add_argument("--lyrics", default=None)
+    c.add_argument("--cot", choices=["full", "melody"], default=None)
+
+    c = sub.add_parser("abc", help="Inspect, replace, or clear a track's stored ABC plan")
+    c.add_argument("project", type=Path)
+    c.add_argument("--track", required=True)
+    c.add_argument("--set-file", type=Path, default=None)
+    c.add_argument("--clear", action="store_true")
+
     c = sub.add_parser("render", help="Render a bar range on a track using its adapter")
     c.add_argument("project", type=Path)
     c.add_argument("--track", required=True)
@@ -74,6 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--end-bar", type=int, required=True)
     c.add_argument("--adapter", default=None)
     c.add_argument("--seed", type=int, default=None)
+    c.add_argument("--style", default=None)
+    c.add_argument("--lyrics", default=None)
+    c.add_argument("--cot", choices=["full", "melody", "off"], default=None)
 
     c = sub.add_parser("bounce", help="Mix active takes to a stereo audio file")
     c.add_argument("project", type=Path)
@@ -135,12 +155,51 @@ def main(argv: list[str] | None = None) -> int:
         conflicts = proj.edit_chords(args.start_bar, args.end_bar, events)
         proj.save()
         print(json.dumps({"chords_set": len(events), "pinned_conflicts": conflicts}, indent=2))
+    elif args.cmd == "plan":
+        params = {}
+        if args.style is not None:
+            params["style"] = args.style
+        if args.lyrics is not None:
+            params["lyrics"] = args.lyrics
+        if args.cot is not None:
+            params["cot"] = args.cot
+        result = proj.plan_region(
+            args.track,
+            args.start_bar,
+            args.end_bar,
+            adapter=args.adapter,
+            params=params or None,
+            seed=args.seed,
+        )
+        proj.save()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    elif args.cmd == "abc":
+        if args.clear:
+            proj.edit_abc(args.track, None)
+            proj.save()
+            print(json.dumps({"track_id": args.track, "abc_artifact": None}, indent=2))
+        elif args.set_file is not None:
+            digest = proj.edit_abc(args.track, args.set_file.read_text(encoding="utf-8"))
+            proj.save()
+            print(json.dumps({"track_id": args.track, "abc_artifact": digest}, indent=2))
+        else:
+            abc_text = proj.get_abc(args.track)
+            if abc_text is not None:
+                sys.stdout.write(abc_text)
     elif args.cmd == "render":
+        params = {}
+        if args.style is not None:
+            params["style"] = args.style
+        if args.lyrics is not None:
+            params["lyrics"] = args.lyrics
+        if args.cot is not None:
+            params["cot"] = args.cot
         take = proj.render_region(
             args.track,
             args.start_bar,
             args.end_bar,
             adapter=args.adapter,
+            params=params or None,
             seed=args.seed,
         )
         proj.save()

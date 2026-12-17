@@ -34,4 +34,14 @@ PYTHONPATH=src python3 -m daw_mcp.server --project /path/to/demo.daw
 
 ### Using the YuE2 adapter (isolated worker)
 
-`YuE2Adapter` drives an existing YuE2 installation via `workers/yue2_worker.py` (defaulting to `/home/henri/YuE/.venv/bin/python`, overridable with `YUE2_PYTHON`).
+`YuE2Adapter` drives an existing local YuE2 installation via `workers/yue2_worker.py`, auto-detecting the installed environment (checking `/home/henri/YuE/.venv/bin/python` and `/home/henri/miniforge3/envs/YuE/bin/python3`, overridable with `YUE2_PYTHON`).
+
+Two-step symbolic planning (`score.abc`) → edit → render workflow:
+
+```bash
+PYTHONPATH=src python3 -m daw_cli.main plan demo.daw --track mix --start-bar 1 --end-bar 5 --style "warm acoustic folk" --lyrics "[Instrumental]"
+PYTHONPATH=src python3 -m daw_cli.main abc demo.daw --track mix > /tmp/score.abc
+# (inspect / edit /tmp/score.abc)
+PYTHONPATH=src python3 -m daw_cli.main abc demo.daw --track mix --set-file /tmp/score.abc
+PYTHONPATH=src python3 -m daw_cli.main render demo.daw --track mix --start-bar 1 --end-bar 5 --style "warm acoustic folk" --lyrics "[Instrumental]"
+```
