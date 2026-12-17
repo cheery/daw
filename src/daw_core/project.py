@@ -16,6 +16,7 @@ from .audio import (
     extract_timbre_anchor,
     fit_to_samples,
     splice_region,
+    trim_collar,
     warp_to_grid,
 )
 from .graph import (
@@ -140,22 +141,214 @@ class Project:
         proj._last_pinned_conflicts = recompute_staleness(proj.data, proj.store)
         return proj
 
-    def _write_manifest(self, *, bump_revision: bool = True) -> None:
-        if bump_revision:
-            self.data.revision += 1
-        raw = json.dumps(self.data.to_dict(), indent=2, ensure_ascii=False) + "\n"
-        rev_path = self.history_dir / f"rev-{self.data.revision:04d}.json"
-        if not rev_path.exists():
-            rev_path.write_text(raw, encoding="utf-8")
+    def _existing_revision_numbers(self) -> list[int]:
+        revs: list[int] = []
+        for p in self.history_dir.glob("rev-*.json"):
+            stem = p.stem
+            if stem.startswith("rev-") and stem[4:].isdigit():
+                revs.append(int(stem[4:]))
+        return sorted(revs)
+
+    def _head_path(self) -> Path:
+        return self.history_dir / "head.json"
+
+    def _load_history_head(self) -> dict[str, list[int]]:
+        hp = self._head_path()
+        if hp.is_file():
+            try:
+                raw = json.loads(hp.read_text(encoding="utf-8"))
+                undo_stack = [int(r) for r in raw.get("undo_stack", [])]
+                redo_stack = [int(r) for r in raw.get("redo_stack", [])]
+                if undo_stack:
+                    return {"undo_stack": undo_stack, "redo_stack": redo_stack}
+            except (ValueError, KeyError, json.JSONDecodeError):
+                pass
+        existing = self._existing_revision_numbers()
+        undo_stack = [r for r in existing if r <= self.data.revision] or [self.data.revision]
+        return {"undo_stack": undo_stack, "redo_stack": []}
+
+    def _save_history_head(self, head: dict[str, list[int]]) -> None:
+        hp = self._head_path()
+        tmp = hp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(head, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(hp)
+
+    def _write_project_json_atomic(self, raw: str) -> None:
         manifest = self.root / "project.json"
         tmp = manifest.with_suffix(".json.tmp")
         tmp.write_text(raw, encoding="utf-8")
         tmp.replace(manifest)
 
+    def _write_manifest(self, *, bump_revision: bool = True) -> None:
+        existing = self._existing_revision_numbers()
+        if bump_revision:
+            head = self._load_history_head()
+            next_rev = max([self.data.revision] + existing) + 1
+            self.data.revision = next_rev
+            if not head["undo_stack"] or head["undo_stack"][-1] != next_rev:
+                head["undo_stack"].append(next_rev)
+            head["redo_stack"] = []
+            self._save_history_head(head)
+        else:
+            if not self._head_path().exists():
+                self._save_history_head({"undo_stack": [self.data.revision], "redo_stack": []})
+        raw = json.dumps(self.data.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        rev_path = self.history_dir / f"rev-{self.data.revision:04d}.json"
+        if not rev_path.exists():
+            rev_path.write_text(raw, encoding="utf-8")
+        self._write_project_json_atomic(raw)
+
     def save(self) -> int:
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         self._write_manifest(bump_revision=True)
         return self.data.revision
+
+    # ── Immutable History: Revisions, Diff, Undo, Redo, Checkout ───────
+
+    def _load_revision_data(self, revision: int) -> ProjectData:
+        rev_path = self.history_dir / f"rev-{int(revision):04d}.json"
+        if not rev_path.is_file():
+            raise FileNotFoundError(f"Revision {revision} not found at {rev_path}")
+        return ProjectData.from_dict(json.loads(rev_path.read_text(encoding="utf-8")))
+
+    def list_revisions(self) -> dict[str, Any]:
+        """List all immutable project snapshots under history/ along with undo/redo state."""
+        head = self._load_history_head()
+        revs = []
+        for rev_num in self._existing_revision_numbers():
+            data = self._load_revision_data(rev_num)
+            revs.append(
+                {
+                    "revision": rev_num,
+                    "active": rev_num == self.data.revision,
+                    "tracks_count": len(data.tracks),
+                    "clips_count": sum(len(t.clips) for t in data.tracks),
+                    "chords_count": len(data.grid.chords),
+                    "takes_count": len(data.takes),
+                }
+            )
+        return {
+            "active_revision": self.data.revision,
+            "can_undo": len(head["undo_stack"]) > 1,
+            "can_redo": len(head["redo_stack"]) > 0,
+            "undo_stack": list(head["undo_stack"]),
+            "redo_stack": list(head["redo_stack"]),
+            "revisions": revs,
+        }
+
+    def diff_revisions(self, rev_a: int, rev_b: int) -> dict[str, Any]:
+        """Compute a structured musical diff between two saved revisions."""
+        da = self._load_revision_data(rev_a)
+        db = self._load_revision_data(rev_b)
+        bg_a = BeatGrid(da.grid, da.ppq, da.sample_rate)
+        bg_b = BeatGrid(db.grid, db.ppq, db.sample_rate)
+
+        grid_changes: dict[str, Any] = {}
+        if da.grid.key != db.grid.key:
+            grid_changes["key"] = {"from": da.grid.key, "to": db.grid.key}
+        bpm_a = da.grid.tempo_events[0].bpm
+        bpm_b = db.grid.tempo_events[0].bpm
+        if bpm_a != bpm_b:
+            grid_changes["bpm"] = {"from": bpm_a, "to": bpm_b}
+        secs_a = [s.to_dict() for s in da.grid.sections]
+        secs_b = [s.to_dict() for s in db.grid.sections]
+        if secs_a != secs_b:
+            grid_changes["sections"] = {"from": secs_a, "to": secs_b}
+
+        chords_a = {c.tick: c.symbol for c in da.grid.chords}
+        chords_b = {c.tick: c.symbol for c in db.grid.chords}
+        all_ticks = sorted(set(chords_a) | set(chords_b))
+        chord_diffs = []
+        for tick in all_ticks:
+            sa, sb = chords_a.get(tick), chords_b.get(tick)
+            if sa != sb:
+                bg_ref = bg_b if sb is not None else bg_a
+                bar, beat = bg_ref.tick_to_bar_beat(tick)
+                chord_diffs.append({"bar": bar, "beat": round(beat, 4), "tick": tick, "from": sa, "to": sb})
+
+        tracks_a = {t.id: t for t in da.tracks}
+        tracks_b = {t.id: t for t in db.tracks}
+        tracks_added = sorted(set(tracks_b) - set(tracks_a))
+        tracks_removed = sorted(set(tracks_a) - set(tracks_b))
+        tracks_changed: dict[str, dict[str, Any]] = {}
+        for tid in sorted(set(tracks_a) & set(tracks_b)):
+            ta, tb = tracks_a[tid], tracks_b[tid]
+            tdiff: dict[str, Any] = {}
+            if ta.mix.to_dict() != tb.mix.to_dict():
+                tdiff["mix"] = {"from": ta.mix.to_dict(), "to": tb.mix.to_dict()}
+            if [p.to_dict() for p in ta.pins] != [p.to_dict() for p in tb.pins]:
+                tdiff["pins"] = {"from": [p.to_dict() for p in ta.pins], "to": [p.to_dict() for p in tb.pins]}
+            if ta.symbolic.to_dict() != tb.symbolic.to_dict():
+                tdiff["symbolic"] = {"from": ta.symbolic.to_dict(), "to": tb.symbolic.to_dict()}
+            if ta.identity.to_dict() != tb.identity.to_dict():
+                tdiff["identity"] = {"from": ta.identity.to_dict(), "to": tb.identity.to_dict()}
+            clips_a = {c.id: {"bars": [c.start_bar, c.end_bar], "active_take_id": c.active_take_id} for c in ta.clips}
+            clips_b = {c.id: {"bars": [c.start_bar, c.end_bar], "active_take_id": c.active_take_id} for c in tb.clips}
+            if clips_a != clips_b:
+                tdiff["clips"] = {"from": clips_a, "to": clips_b}
+            if tdiff:
+                tracks_changed[tid] = tdiff
+
+        return {
+            "from_revision": int(rev_a),
+            "to_revision": int(rev_b),
+            "grid_changes": grid_changes,
+            "chord_changes": chord_diffs,
+            "tracks_added": tracks_added,
+            "tracks_removed": tracks_removed,
+            "tracks_changed": tracks_changed,
+        }
+
+    def _activate_revision(self, target_rev: int, head: dict[str, list[int]]) -> dict[str, Any]:
+        loaded = self._load_revision_data(target_rev)
+        self.data = loaded
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        raw = json.dumps(self.data.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        self._write_project_json_atomic(raw)
+        self._save_history_head(head)
+        return {
+            "revision": self.data.revision,
+            "can_undo": len(head["undo_stack"]) > 1,
+            "can_redo": len(head["redo_stack"]) > 0,
+        }
+
+    def checkout_revision(self, target_rev: int) -> dict[str, Any]:
+        """Restore a previous immutable revision snapshot non-destructively."""
+        # Validate snapshot exists before touching head
+        self._load_revision_data(target_rev)
+        head = self._load_history_head()
+        if not head["undo_stack"] or head["undo_stack"][-1] != int(target_rev):
+            head["undo_stack"].append(int(target_rev))
+        head["redo_stack"] = []
+        return self._activate_revision(int(target_rev), head)
+
+    def undo(self, steps: int = 1) -> dict[str, Any]:
+        """Step backward through immutable project revisions without deleting future snapshots."""
+        n = int(steps)
+        if n < 1:
+            raise ValueError("undo steps must be >= 1")
+        head = self._load_history_head()
+        if len(head["undo_stack"]) <= n:
+            raise ValueError(f"Cannot undo {n} step(s); only {max(0, len(head['undo_stack']) - 1)} available")
+        for _ in range(n):
+            popped = head["undo_stack"].pop()
+            head["redo_stack"].append(popped)
+        target_rev = head["undo_stack"][-1]
+        return self._activate_revision(target_rev, head)
+
+    def redo(self, steps: int = 1) -> dict[str, Any]:
+        """Step forward through previously undone revisions."""
+        n = int(steps)
+        if n < 1:
+            raise ValueError("redo steps must be >= 1")
+        head = self._load_history_head()
+        if len(head["redo_stack"]) < n:
+            raise ValueError(f"Cannot redo {n} step(s); only {len(head['redo_stack'])} available")
+        for _ in range(n):
+            restored = head["redo_stack"].pop()
+            head["undo_stack"].append(restored)
+        target_rev = head["undo_stack"][-1]
+        return self._activate_revision(target_rev, head)
 
     # ── Track & Grid Mutations ─────────────────────────────────────────
 
@@ -722,6 +915,7 @@ class Project:
         seed: int | None = None,
         abc: str | None = None,
         context_audio: dict[str, Path] | None = None,
+        collar_samples: int = 0,
     ) -> GenerateRequest:
         merged_params = {**track.default_renderer.params, **(params or {})}
         t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
@@ -750,6 +944,7 @@ class Project:
             seed=seed,
             context_audio=dict(context_audio or {}),
             abc=abc,
+            collar_samples=max(0, int(collar_samples)),
         )
 
     def _resolve_anchor_wav(
@@ -1014,6 +1209,7 @@ class Project:
         params: dict[str, Any] | None = None,
         seed: int | None = None,
         crossfade_ms: float = 20.0,
+        collar_ms: float | None = None,
         context_bars: int = 2,
         lock_timbre: bool = False,
         timbre_adapter: str = "timbre_locker",
@@ -1026,6 +1222,14 @@ class Project:
         adapter_name = adapter or track.default_renderer.adapter
         gen = self.registry.get_generator(adapter_name)
         stored_abc = load_abc_score(track, self.store)
+
+        enclosing = next((c for c in track.clips if c.start_bar <= start_bar and c.end_bar >= end_bar), None)
+        is_splice = enclosing is not None and (enclosing.start_bar < start_bar or enclosing.end_bar > end_bar)
+        if collar_ms is None:
+            eff_collar_ms = min(100.0, max(0.0, crossfade_ms)) if (gen.requires_gpu and is_splice) else 0.0
+        else:
+            eff_collar_ms = max(0.0, min(200.0, float(collar_ms)))
+        collar_samples = int(round((eff_collar_ms / 1000.0) * self.data.sample_rate))
 
         with tempfile.TemporaryDirectory(prefix="daw-render-") as tmpdir:
             tmp = Path(tmpdir)
@@ -1040,9 +1244,15 @@ class Project:
                 seed=seed,
                 abc=stored_abc,
                 context_audio=ctx_audio,
+                collar_samples=collar_samples,
             )
             res = gen.generate(req)
-            patch_audio = fit_to_samples(res.audio, req.duration_samples)
+            patch_audio = trim_collar(
+                res.audio,
+                req.duration_samples,
+                pre_collar=collar_samples,
+                post_collar=collar_samples,
+            )
 
             extra_take_params: dict[str, Any] = {}
             rendered_abc = res.extra_artifacts.get("abc")
@@ -1050,6 +1260,8 @@ class Project:
                 extra_take_params["_abc_artifact"] = self.store.put_text(rendered_abc, ext="abc")
             if ctx_audio:
                 extra_take_params["_context_audio_keys"] = sorted(ctx_audio.keys())
+            if eff_collar_ms > 0.0:
+                extra_take_params["_collar_ms"] = eff_collar_ms
 
             if lock_timbre:
                 patch_audio, timbre_meta = self._run_timbre_match_on_array(
@@ -1085,6 +1297,7 @@ class Project:
         seed: int | None = None,
         context_bars: int = 2,
         crossfade_ms: float = 20.0,
+        collar_ms: float | None = None,
         lock_timbre: bool = False,
         timbre_adapter: str = "timbre_locker",
         timbre_params: dict[str, Any] | None = None,
@@ -1098,6 +1311,11 @@ class Project:
         lane = load_symbolic_lane(track, self.store)
         eff_lyrics = lyrics or " ".join(l.text for l in lane.lyrics if t0 <= l.start_tick < t1)
         eff_prompt = prompt or track.identity.prompt or f"{track.role}, {int(round(self.data.grid.tempo_events[0].bpm))} BPM"
+        eff_collar_ms = (
+            min(100.0, max(0.0, crossfade_ms))
+            if collar_ms is None
+            else max(0.0, min(200.0, float(collar_ms)))
+        )
 
         with tempfile.TemporaryDirectory(prefix="daw-inpaint-") as tmpdir:
             tmp = Path(tmpdir)
@@ -1109,10 +1327,17 @@ class Project:
                 context_bars=context_bars,
                 always_write_window_base=True,
             )
+            ctx_dur_sec = float(meta["ctx_samples"]) / float(self.data.sample_rate)
+            collar_sec = eff_collar_ms / 1000.0
+            # Expand the neural repaint mask slightly by +-collar_sec inside the context window so
+            # mask-edge discontinuities fall outside [start_bar, end_bar) and are discarded when splicing.
+            mask_start = max(0.0, float(meta["mask_start_sec"]) - collar_sec)
+            mask_end = min(ctx_dur_sec, float(meta["mask_end_sec"]) + collar_sec)
+
             inpaint_req = InpaintRequest(
                 base_audio_path=ctx_audio["window_base"],
-                mask_start_sec=float(meta["mask_start_sec"]),
-                mask_end_sec=float(meta["mask_end_sec"]),
+                mask_start_sec=mask_start,
+                mask_end_sec=mask_end,
                 sample_rate=self.data.sample_rate,
                 prompt=eff_prompt,
                 lyrics=eff_lyrics,
@@ -1136,6 +1361,7 @@ class Project:
             extra_params: dict[str, Any] = {
                 "_inpaint_window_bars": [meta["ctx_start_bar"], meta["ctx_end_bar"]],
                 "_context_stems": sorted(sibling_stems.keys()),
+                **({"_collar_ms": eff_collar_ms} if eff_collar_ms > 0.0 else {}),
             }
             if lock_timbre:
                 patch_audio, timbre_meta = self._run_timbre_match_on_array(
@@ -1292,10 +1518,13 @@ class Project:
 
     def status(self) -> dict[str, Any]:
         conflicts = recompute_staleness(self.data, self.store)
+        head = self._load_history_head()
         return {
             "id": self.data.id,
             "name": self.data.name,
             "revision": self.data.revision,
+            "can_undo": len(head["undo_stack"]) > 1,
+            "can_redo": len(head["redo_stack"]) > 0,
             "sample_rate": self.data.sample_rate,
             "ppq": self.data.ppq,
             "key": self.data.grid.key,

@@ -572,6 +572,10 @@
     const p = state.project;
     if (!p) return;
     elName.textContent = p.name;
+    const btnUndo = document.getElementById("btn-undo");
+    const btnRedo = document.getElementById("btn-redo");
+    if (btnUndo) btnUndo.disabled = !p.can_undo;
+    if (btnRedo) btnRedo.disabled = !p.can_redo;
     elMeta.innerHTML = [
       `<span class="pill">${p.bpm} BPM</span>`,
       `<span class="pill">Key ${p.key}</span>`,
@@ -944,6 +948,18 @@
   elSelEnd.addEventListener("change", () => {
     state.selEnd = parseInt(elSelEnd.value, 10) || state.selStart + 1;
     syncSelectionInputs();
+  });
+
+  document.getElementById("btn-undo").addEventListener("click", async () => {
+    const res = await api("/api/undo", { method: "POST", body: JSON.stringify({ steps: 1 }) });
+    showToast(`Undid to rev ${res.revision}`);
+    await refreshProject(true);
+  });
+
+  document.getElementById("btn-redo").addEventListener("click", async () => {
+    const res = await api("/api/redo", { method: "POST", body: JSON.stringify({ steps: 1 }) });
+    showToast(`Redid to rev ${res.revision}`);
+    await refreshProject(true);
   });
 
   document.getElementById("btn-add-track").addEventListener("click", async () => {

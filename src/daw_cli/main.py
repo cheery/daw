@@ -150,6 +150,26 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--start-bar", type=int, default=1)
     c.add_argument("--end-bar", type=int, default=None)
 
+    c = sub.add_parser("history", help="List saved immutable project revisions and undo/redo state")
+    c.add_argument("project", type=Path)
+
+    c = sub.add_parser("diff", help="Show structured musical diff between two saved revisions")
+    c.add_argument("project", type=Path)
+    c.add_argument("rev_a", type=int)
+    c.add_argument("rev_b", type=int)
+
+    c = sub.add_parser("undo", help="Undo one or more saved project revisions")
+    c.add_argument("project", type=Path)
+    c.add_argument("--steps", type=int, default=1)
+
+    c = sub.add_parser("redo", help="Redo one or more undone project revisions")
+    c.add_argument("project", type=Path)
+    c.add_argument("--steps", type=int, default=1)
+
+    c = sub.add_parser("checkout", help="Restore a specific saved revision non-destructively")
+    c.add_argument("project", type=Path)
+    c.add_argument("revision", type=int)
+
     return p
 
 
@@ -309,6 +329,16 @@ def main(argv: list[str] | None = None) -> int:
                 end_bar=args.end_bar,
             )
         )
+    elif args.cmd == "history":
+        print(json.dumps(proj.list_revisions(), indent=2))
+    elif args.cmd == "diff":
+        print(json.dumps(proj.diff_revisions(args.rev_a, args.rev_b), indent=2))
+    elif args.cmd == "undo":
+        print(json.dumps(proj.undo(steps=args.steps), indent=2))
+    elif args.cmd == "redo":
+        print(json.dumps(proj.redo(steps=args.steps), indent=2))
+    elif args.cmd == "checkout":
+        print(json.dumps(proj.checkout_revision(args.revision), indent=2))
     return 0
 
 

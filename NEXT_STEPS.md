@@ -76,7 +76,7 @@ Executed the full 16-bar loop via [scripts/run_phase1_vertical_slice.py](./scrip
 ---
 
 ## Known Small Improvements to Keep in Mind
-- `export_yue2_abc` currently projects pitches in `K:C` with explicit sharps (valid under YuE2's native ABC validator); later enhance it to emit native key signatures matching `grid.key` and flat spellings where appropriate.
+- [x] Native key signatures & flat spellings in `export_yue2_abc` (`normalize_abc_key`, per-bar accidental tracking, sharp/flat key spelling matching `grid.key`).
 - [x] Dedicated `.venv` for `/home/henri/daw` with native `soundfile` + `scipy` + `pytest`, plus isolated ML worker venvs under `.venvs/` (`separator`: PyTorch XPU + `audio-separator`, `transcriber`: `basic-pitch` ONNX + `librosa`, `inpainter`: PyTorch XPU + `ACE-Step 1.5`, `timbre`: PyTorch XPU + `Seed-VC`).
-- Add crossfade collar extension (rendering ±20–100 ms extra audio before/after `[start_bar, end_bar)`) for neural renderers so boundary crossfades blend natural audio tails rather than hard-clipped edges.
-- Add revision history helpers (`undo`, `redo`, `checkout_revision`, `diff`) leveraging `history/rev-XXXX.json`.
+- [x] Crossfade collar extension (`collar_ms` / `GenerateRequest.collar_samples` + `trim_collar` + expanded inpainter mask collar) so neural boundary artifacts fall outside `[start_bar, end_bar)` while untouched audio stays bit-identical.
+- [x] Immutable revision history (`list_revisions`, `diff_revisions`, `checkout_revision`, `undo`, `redo`) across `daw-core`, CLI, MCP, and `daw-web`.

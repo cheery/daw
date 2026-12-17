@@ -6,7 +6,7 @@ from .audit import (
     measure_timbre_continuity,
     snapshot_bar_hashes,
 )
-from .grid import BeatGrid, export_yue2_abc, midi_to_abc_pitch
+from .grid import BeatGrid, export_yue2_abc, midi_to_abc_pitch, normalize_abc_key
 from .project import Project
 from .protocols import (
     AdapterRegistry,
@@ -90,5 +90,6 @@ __all__ = [
     "measure_seam_click",
     "measure_timbre_continuity",
     "midi_to_abc_pitch",
+    "normalize_abc_key",
     "snapshot_bar_hashes",
 ]

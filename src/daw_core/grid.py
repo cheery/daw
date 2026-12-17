@@ -6,6 +6,84 @@ from .schema import Grid, NoteEvent, ChordEvent, TimeSignature
 
 _NOTE_NAMES_SHARP = ["C", "^C", "D", "^D", "E", "F", "^F", "G", "^G", "A", "^A", "B"]
 
+_LETTER_NATURAL_PC: dict[str, int] = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_PC_TO_NATURAL_LETTER: dict[int, str] = {pc: l for l, pc in _LETTER_NATURAL_PC.items()}
+_SHARP_ORDER = ("F", "C", "G", "D", "A", "E", "B")
+_FLAT_ORDER = ("B", "E", "A", "D", "G", "C", "F")
+
+# Canonical ABC key name -> signed fifths (+sharps, -flats)
+_KEY_FIFTHS: dict[str, int] = {
+    "C": 0, "Am": 0,
+    "G": 1, "Em": 1,
+    "D": 2, "Bm": 2,
+    "A": 3, "F#m": 3,
+    "E": 4, "C#m": 4,
+    "B": 5, "G#m": 5,
+    "F#": 6, "D#m": 6,
+    "C#": 7, "A#m": 7,
+    "F": -1, "Dm": -1,
+    "Bb": -2, "Gm": -2,
+    "Eb": -3, "Cm": -3,
+    "Ab": -4, "Fm": -4,
+    "Db": -5, "Bbm": -5,
+    "Gb": -6, "Ebm": -6,
+    "Cb": -7, "Abm": -7,
+}
+
+_CHROMATIC_SHARP_SPELLING: dict[int, tuple[str, int]] = {
+    1: ("C", 1), 3: ("D", 1), 6: ("F", 1), 8: ("G", 1), 10: ("A", 1),
+}
+_CHROMATIC_FLAT_SPELLING: dict[int, tuple[str, int]] = {
+    1: ("D", -1), 3: ("E", -1), 6: ("G", -1), 8: ("A", -1), 10: ("B", -1),
+}
+
+
+def normalize_abc_key(key: str | None) -> str:
+    """Normalize common key strings (e.g. 'G major', 'f# minor', 'Bb') to canonical ABC K: header."""
+    if not key or not key.strip():
+        return "C"
+    s = key.strip()
+    lower = s.lower()
+    is_minor = False
+    if lower.endswith("minor"):
+        is_minor = True
+        s = s[:-5].strip()
+    elif lower.endswith("major"):
+        s = s[:-5].strip()
+    elif lower.endswith("min"):
+        is_minor = True
+        s = s[:-3].strip()
+    elif lower.endswith("maj"):
+        s = s[:-3].strip()
+    elif len(s) >= 2 and s[-1] == "m" and s[-2] != " ":
+        is_minor = True
+        s = s[:-1].strip()
+    s = s.replace("♯", "#").replace("♭", "b")
+    if not s:
+        return "C"
+    tonic = s[0].upper() + (s[1:] if len(s) > 1 else "")
+    cand = f"{tonic}m" if is_minor else tonic
+    if cand in _KEY_FIFTHS:
+        return cand
+    # Enharmonic fallback (e.g. A# -> Bb, D# -> Eb, G# -> Ab, Gb minor -> F#m)
+    enharmonic = {
+        "A#": "Bb", "D#": "Eb", "G#": "Ab",
+        "Dbm": "C#m", "Gbm": "F#m", "Cbm": "Bm",
+    }
+    return enharmonic.get(cand, "C")
+
+
+def _key_letter_accidentals(canonical_key: str) -> tuple[dict[str, int], int]:
+    fifths = _KEY_FIFTHS.get(canonical_key, 0)
+    acc: dict[str, int] = {l: 0 for l in _LETTER_NATURAL_PC}
+    if fifths > 0:
+        for l in _SHARP_ORDER[:fifths]:
+            acc[l] = 1
+    elif fifths < 0:
+        for l in _FLAT_ORDER[:-fifths]:
+            acc[l] = -1
+    return acc, fifths
+
 
 @dataclass(frozen=True)
 class BeatGrid:
@@ -110,20 +188,57 @@ class BeatGrid:
         return s1 - s0
 
 
-def midi_to_abc_pitch(pitch: int) -> str:
-    """Convert MIDI pitch (0..127, C4=60) to ABC notation in K:C."""
-    octave = (pitch // 12) - 1  # C4 -> octave 4
-    name = _NOTE_NAMES_SHARP[pitch % 12]
-    accidental = name[:-1]
-    letter = name[-1]
+def midi_to_abc_pitch(
+    pitch: int,
+    *,
+    key: str = "C",
+    bar_accidentals: dict[tuple[str, int], int] | None = None,
+) -> str:
+    """Convert MIDI pitch (0..127, C4=60) to ABC notation respecting `key` and per-bar accidentals."""
+    canonical_key = normalize_abc_key(key)
+    key_acc, fifths = _key_letter_accidentals(canonical_key)
+    pc = pitch % 12
+
+    # 1. Check diatonic pitch classes of the key signature
+    diatonic_by_pc: dict[int, tuple[str, int]] = {}
+    for letter, base_pc in _LETTER_NATURAL_PC.items():
+        diatonic_by_pc[(base_pc + key_acc[letter]) % 12] = (letter, key_acc[letter])
+
+    if pc in diatonic_by_pc:
+        letter, target_acc = diatonic_by_pc[pc]
+    elif pc in _PC_TO_NATURAL_LETTER:
+        # Natural tone altered by key signature (e.g., F natural in K:G or B natural in K:F)
+        letter, target_acc = _PC_TO_NATURAL_LETTER[pc], 0
+    elif fifths < 0:
+        letter, target_acc = _CHROMATIC_FLAT_SPELLING[pc]
+    else:
+        letter, target_acc = _CHROMATIC_SHARP_SPELLING[pc]
+
+    octave = (pitch - target_acc) // 12 - 1
+    default_acc = key_acc[letter]
+    active_acc = bar_accidentals.get((letter, octave), default_acc) if bar_accidentals is not None else default_acc
+
+    if target_acc == active_acc:
+        accidental = ""
+    elif target_acc == 0:
+        accidental = "="
+    elif target_acc == 1:
+        accidental = "^"
+    else:
+        accidental = "_"
+
+    if bar_accidentals is not None and target_acc != active_acc:
+        bar_accidentals[(letter, octave)] = target_acc
+
+    out_letter = letter
     if octave >= 5:
-        letter = letter.lower()
+        out_letter = letter.lower()
         marks = "'" * (octave - 5)
     elif octave == 4:
         marks = ""
     else:
         marks = "," * (4 - octave)
-    return f"{accidental}{letter}{marks}"
+    return f"{accidental}{out_letter}{marks}"
 
 
 def _format_duration_units(units: int, token: str, *, is_rest: bool = False) -> str:
@@ -154,6 +269,7 @@ def export_yue2_abc(
     unit_ticks = beat_grid.ppq // 4  # 1/16 note
     ts0 = beat_grid.time_signature_at_bar(start_bar)
     bpm0 = int(round(beat_grid.grid.tempo_events[0].bpm))
+    abc_key = normalize_abc_key(beat_grid.grid.key)
     lines = [
         "X:1",
         "T:",
@@ -162,7 +278,7 @@ def export_yue2_abc(
         f"Q:1/4={bpm0}",
         'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"',
         'V: Ins clef=treble name="Ins Melody" snm="Inst."',
-        "K:C",
+        f"K:{abc_key}",
     ]
     chords_by_tick: dict[int, str] = {c.tick: c.symbol for c in beat_grid.grid.chords} if include_chords else {}
 
@@ -173,8 +289,6 @@ def export_yue2_abc(
         bar_notes = [n for n in notes if n.start_tick < t1 and n.end_tick > t0]
         bar_notes.sort(key=lambda n: (n.start_tick, -n.pitch))
 
-        # Quantize events onto 1/16th grid inside this bar.
-        grid_slots: list[tuple[str | None, int | None, bool]] = []
         # Build chord map by slot
         slot_chords: dict[int, str] = {}
         if attach_chords:
@@ -199,6 +313,7 @@ def export_yue2_abc(
             return "Z"
 
         tokens: list[str] = []
+        bar_accidentals: dict[tuple[str, int], int] = {}
         i = 0
         while i < bar_units:
             chord_prefix = f'"{slot_chords[i]}"' if i in slot_chords else ""
@@ -211,7 +326,7 @@ def export_yue2_abc(
                 tokens.append(chord_prefix + _format_duration_units(dur, "z", is_rest=True))
             else:
                 # If a chord split a held note, emit a tie from the previous token
-                abc_pitch = midi_to_abc_pitch(p)
+                abc_pitch = midi_to_abc_pitch(p, key=abc_key, bar_accidentals=bar_accidentals)
                 chunk = chord_prefix + _format_duration_units(dur, abc_pitch, is_rest=False)
                 if i > 0 and not slot_onset[i] and slot_pitch[i - 1] == p and tokens:
                     tokens[-1] = tokens[-1] + "-"

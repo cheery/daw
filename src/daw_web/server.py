@@ -390,6 +390,35 @@ class DawWebApp:
                 export_stems=bool(body.get("export_stems", False)),
             )
 
+    def list_revisions(self) -> dict[str, Any]:
+        with self._lock:
+            return self._sync_from_disk().list_revisions()
+
+    def diff_revisions(self, rev_a: int, rev_b: int) -> dict[str, Any]:
+        with self._lock:
+            return self._sync_from_disk().diff_revisions(rev_a, rev_b)
+
+    def undo(self, steps: int = 1) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            res = p.undo(steps=steps)
+            self._manifest_mtime_ns = self._read_mtime_ns()
+            return {**res, "project": self.get_project_payload()}
+
+    def redo(self, steps: int = 1) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            res = p.redo(steps=steps)
+            self._manifest_mtime_ns = self._read_mtime_ns()
+            return {**res, "project": self.get_project_payload()}
+
+    def checkout_revision(self, revision: int) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            res = p.checkout_revision(revision)
+            self._manifest_mtime_ns = self._read_mtime_ns()
+            return {**res, "project": self.get_project_payload()}
+
 
 def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseHTTPRequestHandler]:
     class DawRequestHandler(BaseHTTPRequestHandler):
@@ -477,6 +506,16 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                     self._send_json(app.get_project_payload())
                     return
 
+                if path == "/api/history":
+                    self._send_json(app.list_revisions())
+                    return
+
+                if path == "/api/diff":
+                    rev_a = int(query["from"][0])
+                    rev_b = int(query["to"][0])
+                    self._send_json(app.diff_revisions(rev_a, rev_b))
+                    return
+
                 if path == "/api/events":
                     self._stream_sse()
                     return
@@ -518,6 +557,15 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                     return
                 if path == "/api/bounce":
                     self._send_json(app.bounce(body))
+                    return
+                if path == "/api/undo":
+                    self._send_json(app.undo(steps=int(body.get("steps", 1))))
+                    return
+                if path == "/api/redo":
+                    self._send_json(app.redo(steps=int(body.get("steps", 1))))
+                    return
+                if path == "/api/checkout":
+                    self._send_json(app.checkout_revision(int(body["revision"])))
                     return
 
                 parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/") if p]

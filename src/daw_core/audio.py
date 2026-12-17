@@ -314,6 +314,22 @@ def fit_to_samples(audio: np.ndarray, target_samples: int) -> np.ndarray:
     return out
 
 
+def trim_collar(
+    audio: np.ndarray,
+    target_samples: int,
+    *,
+    pre_collar: int = 0,
+    post_collar: int = 0,
+) -> np.ndarray:
+    """Trim pre/post render collars when an adapter returned collared audio; otherwise fit cleanly."""
+    arr = ensure_stereo_f32(audio)
+    pre = max(0, int(pre_collar))
+    post = max(0, int(post_collar))
+    if (pre > 0 or post > 0) and len(arr) >= target_samples + pre + post:
+        return np.ascontiguousarray(arr[pre : pre + target_samples])
+    return fit_to_samples(arr, target_samples)
+
+
 def equal_power_crossfade(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Equal-power (cosine/sine) crossfade between two equal-length stereo arrays."""
     a = ensure_stereo_f32(a)

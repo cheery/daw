@@ -48,6 +48,7 @@ class GenerateRequest:
     seed: int | None = None
     context_audio: dict[str, Path] = field(default_factory=dict)
     abc: str | None = None
+    collar_samples: int = 0
 
 
 @dataclass

@@ -350,6 +350,48 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "list_revisions",
+        "description": "List all saved immutable project revisions and undo/redo availability.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "diff_revisions",
+        "description": "Compute a structured musical diff (grid, chords, tracks, pins, clips, symbolic) between two saved revisions.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["rev_a", "rev_b"],
+            "properties": {
+                "rev_a": {"type": "integer", "minimum": 1},
+                "rev_b": {"type": "integer", "minimum": 1},
+            },
+        },
+    },
+    {
+        "name": "undo",
+        "description": "Non-destructively undo one or more saved project revisions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer", "minimum": 1, "default": 1}},
+        },
+    },
+    {
+        "name": "redo",
+        "description": "Non-destructively redo one or more undone project revisions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer", "minimum": 1, "default": 1}},
+        },
+    },
+    {
+        "name": "checkout_revision",
+        "description": "Restore a specific saved project revision non-destructively.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["revision"],
+            "properties": {"revision": {"type": "integer", "minimum": 1}},
+        },
+    },
 ]
 
 
@@ -656,6 +698,19 @@ class DawMCPServer:
                     end_bar=args.get("end_bar"),
                 )
             }
+        if name == "list_revisions":
+            return p.list_revisions()
+        if name == "diff_revisions":
+            return p.diff_revisions(int(args["rev_a"]), int(args["rev_b"]))
+        if name == "undo":
+            res = p.undo(steps=int(args.get("steps", 1)))
+            return {**res, "status": p.status()}
+        if name == "redo":
+            res = p.redo(steps=int(args.get("steps", 1)))
+            return {**res, "status": p.status()}
+        if name == "checkout_revision":
+            res = p.checkout_revision(int(args["revision"]))
+            return {**res, "status": p.status()}
         raise KeyError(f"Unknown tool: {name!r}")
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
