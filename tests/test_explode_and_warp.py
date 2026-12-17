@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -148,7 +149,7 @@ def test_separator_and_transcriber_workers_dsp(tmp_path):
 def test_separator_auto_fails_loudly_without_ml_backend(tmp_path):
     mix_path = tmp_path / "tiny.wav"
     write_audio_file(mix_path, _sine_stereo(220.0, 0.5), 48000)
-    sep = SeparatorAdapter(backend="auto", allow_dsp_fallback=False)
+    sep = SeparatorAdapter(python_executable=sys.executable, backend="auto", allow_dsp_fallback=False)
     with pytest.raises(WorkerError, match="audio-separator"):
         sep.analyze(AnalyzeRequest(audio_path=mix_path, tasks=["stems"]))
 

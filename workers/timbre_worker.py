@@ -6,6 +6,7 @@ Logs/progress remain on stderr.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import json
@@ -158,27 +159,74 @@ def _match_timbre_seed_vc(
     role: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
+    import torch  # type: ignore
+
+    # PyTorch 2.16+ removed torch.jit.script; seed-vc uses it as an optional decorator
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *a, **kw: fn  # type: ignore[attr-defined]
+
     from seed_vc_wrapper import SeedVCWrapper  # type: ignore
 
-    wrapper = SeedVCWrapper()
+    req_dev = str(params.get("device", "auto"))
+    if req_dev == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            dev = torch.device("xpu")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            dev = torch.device("mps")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(req_dev)
+
     f0_condition = bool(params.get("f0_condition", role in {"lead_vocal", "backing_vocal"}))
     diffusion_steps = int(params.get("diffusion_steps", 25))
-    semi_tone_shift = int(params.get("semi_tone_shift", 0))
-    result = wrapper.convert_voice(
-        source=str(source_path),
-        target=str(anchor_path),
-        diffusion_steps=diffusion_steps,
-        f0_condition=f0_condition,
-        semi_tone_shift=semi_tone_shift,
-    )
-    if isinstance(result, tuple) and len(result) == 2:
-        sr, arr = result
-        _write_wav_pcm24(output_path, np.asarray(arr, dtype=np.float32), int(sr))
-    elif isinstance(result, (str, Path)) and Path(result).is_file():
-        shutil.copyfile(result, output_path)
+    pitch_shift = int(params.get("pitch_shift", params.get("semi_tone_shift", 0)))
+    auto_f0_adjust = bool(params.get("auto_f0_adjust", True))
+    sr_out = 44100 if f0_condition else 22050
+
+    with contextlib.redirect_stdout(sys.stderr):
+        wrapper = SeedVCWrapper(device=dev)
+        res = wrapper.convert_voice(
+            source=str(source_path),
+            target=str(anchor_path),
+            diffusion_steps=diffusion_steps,
+            f0_condition=f0_condition,
+            auto_f0_adjust=auto_f0_adjust,
+            pitch_shift=pitch_shift,
+            stream_output=False,
+        )
+        # SeedVCWrapper.convert_voice is a generator function even when stream_output=False
+        final_audio = None
+        if hasattr(res, "__next__"):
+            try:
+                while True:
+                    yielded = next(res)
+                    if isinstance(yielded, tuple) and len(yielded) == 2 and yielded[1] is not None:
+                        final_audio = yielded[1]
+            except StopIteration as stop:
+                if stop.value is not None:
+                    final_audio = stop.value
+        else:
+            final_audio = res
+
+    if isinstance(final_audio, tuple) and len(final_audio) == 2:
+        sr_out, arr = int(final_audio[0]), np.asarray(final_audio[1], dtype=np.float32)
+        _write_wav_pcm24(output_path, arr, sr_out)
+    elif isinstance(final_audio, np.ndarray):
+        _write_wav_pcm24(output_path, final_audio.astype(np.float32), sr_out)
+    elif isinstance(final_audio, (str, Path)) and Path(final_audio).is_file():
+        shutil.copyfile(final_audio, output_path)
     else:
-        raise RuntimeError(f"Unexpected SeedVCWrapper.convert_voice return type: {type(result).__name__}")
-    return {"backend": "seed_vc", "diffusion_steps": diffusion_steps, "f0_condition": f0_condition}
+        raise RuntimeError(f"Unexpected SeedVCWrapper.convert_voice return type: {type(final_audio).__name__}")
+    return {
+        "backend": "seed_vc",
+        "device": str(dev),
+        "diffusion_steps": diffusion_steps,
+        "f0_condition": f0_condition,
+        "sample_rate": sr_out,
+    }
 
 
 def _match_timbre_rvc(

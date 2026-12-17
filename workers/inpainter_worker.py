@@ -6,6 +6,7 @@ Logs/progress remain on stderr.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import importlib.util
@@ -161,32 +162,98 @@ def _inpaint_ace_step(
     seed: int,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    from acestep.pipeline_ace_step import ACEStepPipeline  # type: ignore
+    with contextlib.redirect_stdout(sys.stderr):
+        if importlib.util.find_spec("acestep.handler") is not None:
+            # ACE-Step 1.5 native handler + generate_music repaint API
+            from acestep.handler import AceStepHandler  # type: ignore
+            from acestep.inference import GenerationConfig, GenerationParams, generate_music  # type: ignore
 
-    checkpoint_dir = params.get("checkpoint_dir", "")
-    pipe = ACEStepPipeline(checkpoint_dir=checkpoint_dir or None)
-    retake_variance = float(params.get("retake_variance", 0.7))
-    infer_step = int(params.get("infer_step", 27))
-    guidance_scale = float(params.get("guidance_scale", 15.0))
-    pipe(
-        task="repaint",
-        prompt=prompt,
-        lyrics=lyrics,
-        src_audio_path=str(base_audio_path),
-        repaint_start=float(mask_start_sec),
-        repaint_end=float(mask_end_sec),
-        retake_variance=retake_variance,
-        infer_step=infer_step,
-        guidance_scale=guidance_scale,
-        manual_seeds=[int(seed)],
-        save_path=str(output_path),
-    )
-    return {
-        "backend": "ace_step",
-        "retake_variance": retake_variance,
-        "infer_step": infer_step,
-        "seed": seed,
-    }
+            project_root = str(
+                params.get("project_root")
+                or (Path(__file__).resolve().parents[1] / ".venvs" / "repos" / "ACE-Step-1.5")
+            )
+            config_path = str(params.get("config_path", "acestep-v15-turbo"))
+            device = str(params.get("device", "auto"))
+            infer_step = int(params.get("infer_step", 8))
+            guidance_scale = float(params.get("guidance_scale", 7.0))
+
+            dit_handler = AceStepHandler()
+            status_msg, ok = dit_handler.initialize_service(
+                project_root=project_root,
+                config_path=config_path,
+                device=device,
+                use_flash_attention=False,
+                compile_model=False,
+            )
+            if not ok:
+                raise RuntimeError(f"ACE-Step 1.5 initialize_service failed: {status_msg}")
+
+            gen_params = GenerationParams(
+                task_type="repaint",
+                src_audio=str(base_audio_path),
+                repainting_start=float(mask_start_sec),
+                repainting_end=float(mask_end_sec),
+                caption=prompt,
+                lyrics=lyrics,
+                inference_steps=infer_step,
+                guidance_scale=guidance_scale,
+                seed=int(seed),
+                thinking=False,
+            )
+            gen_cfg = GenerationConfig(
+                batch_size=1,
+                use_random_seed=False,
+                seeds=[int(seed)],
+                audio_format="wav",
+            )
+            result = generate_music(
+                dit_handler,
+                llm_handler=None,
+                params=gen_params,
+                config=gen_cfg,
+                save_dir=str(output_path.parent),
+            )
+            if not result.success or not result.audios:
+                raise RuntimeError(f"ACE-Step 1.5 repaint failed: {result.error or result.status_message}")
+            produced = Path(result.audios[0]["path"])
+            if produced.resolve() != output_path.resolve():
+                shutil.copyfile(produced, output_path)
+            return {
+                "backend": "ace_step",
+                "version": "1.5",
+                "config_path": config_path,
+                "infer_step": infer_step,
+                "seed": seed,
+            }
+
+        # Legacy ACE-Step 1.0 API fallback
+        from acestep.pipeline_ace_step import ACEStepPipeline  # type: ignore
+
+        checkpoint_dir = params.get("checkpoint_dir", "")
+        pipe = ACEStepPipeline(checkpoint_dir=checkpoint_dir or None)
+        retake_variance = float(params.get("retake_variance", 0.7))
+        infer_step = int(params.get("infer_step", 27))
+        guidance_scale = float(params.get("guidance_scale", 15.0))
+        pipe(
+            task="repaint",
+            prompt=prompt,
+            lyrics=lyrics,
+            src_audio_path=str(base_audio_path),
+            repaint_start=float(mask_start_sec),
+            repaint_end=float(mask_end_sec),
+            retake_variance=retake_variance,
+            infer_step=infer_step,
+            guidance_scale=guidance_scale,
+            manual_seeds=[int(seed)],
+            save_path=str(output_path),
+        )
+        return {
+            "backend": "ace_step",
+            "version": "1.0",
+            "retake_variance": retake_variance,
+            "infer_step": infer_step,
+            "seed": seed,
+        }
 
 
 def _inpaint_vampnet(

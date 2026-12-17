@@ -263,11 +263,11 @@ def test_inpainter_and_timbre_auto_fail_loudly_without_ml_backends(tmp_path):
     from daw_core import InpaintRequest, TimbreRequest
 
     with pytest.raises(WorkerError, match="ace-step"):
-        InpainterAdapter(backend="auto", allow_dsp_fallback=False).inpaint(
+        InpainterAdapter(python_executable=sys.executable, backend="auto", allow_dsp_fallback=False).inpaint(
             InpaintRequest(base_audio_path=wav, mask_start_sec=0.2, mask_end_sec=0.8, sample_rate=48000)
         )
     with pytest.raises(WorkerError, match="seed-vc"):
-        TimbreLockerAdapter(backend="auto", allow_dsp_fallback=False).match_timbre(
+        TimbreLockerAdapter(python_executable=sys.executable, backend="auto", allow_dsp_fallback=False).match_timbre(
             TimbreRequest(source_audio_path=wav, anchor_audio_path=wav, sample_rate=48000)
         )
 

@@ -8,6 +8,7 @@ Protocol: reads one JSON line from stdin, writes one JSON line to stdout.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import json
@@ -133,14 +134,23 @@ def _track_beats_dsp(mono: np.ndarray, sr: int, min_bpm: float = 60.0, max_bpm: 
     return round(bpm, 2), beats or [0.0]
 
 
-def _track_beats(audio_path: Path, mono: np.ndarray, sr: int, min_bpm: float, max_bpm: float) -> tuple[float, list[float], str]:
-    if importlib.util.find_spec("librosa") is not None:
+def _track_beats(
+    audio_path: Path,
+    mono: np.ndarray,
+    sr: int,
+    min_bpm: float,
+    max_bpm: float,
+    *,
+    prefer_librosa: bool = True,
+) -> tuple[float, list[float], str]:
+    if prefer_librosa and importlib.util.find_spec("librosa") is not None:
         import librosa  # type: ignore
 
         tempo, beat_frames = librosa.beat.beat_track(y=mono, sr=sr)
         bpm_val = float(np.asarray(tempo).reshape(-1)[0])
         beats_sec = librosa.frames_to_time(beat_frames, sr=sr).tolist()
-        return round(bpm_val, 2), [round(float(t), 4) for t in beats_sec], "librosa"
+        if bpm_val > 0.0 and len(beats_sec) >= 2:
+            return round(bpm_val, 2), [round(float(t), 4) for t in beats_sec], "librosa"
     bpm, beats = _track_beats_dsp(mono, sr, min_bpm=min_bpm, max_bpm=max_bpm)
     return bpm, beats, "dsp"
 
@@ -286,7 +296,8 @@ def _transcribe_basic_pitch(audio_path: Path) -> list[dict[str, Any]]:
     from basic_pitch import ICASSP_2022_MODEL_PATH  # type: ignore
     from basic_pitch.inference import predict  # type: ignore
 
-    _, _, note_events = predict(str(audio_path), ICASSP_2022_MODEL_PATH)
+    with contextlib.redirect_stdout(sys.stderr):
+        _, _, note_events = predict(str(audio_path), ICASSP_2022_MODEL_PATH)
     notes: list[dict[str, Any]] = []
     for start_t, end_t, pitch_midi, amplitude, *_ in note_events:
         vel = int(max(1, min(127, round(float(amplitude) * 127.0))))
@@ -395,7 +406,14 @@ def main() -> int:
         need_beats = "beats" in tasks or need_chords
 
         if need_beats:
-            bpm, beats_sec, beat_backend = _track_beats(audio_path, mono, sr, min_bpm=min_bpm, max_bpm=max_bpm)
+            bpm, beats_sec, beat_backend = _track_beats(
+                audio_path,
+                mono,
+                sr,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
+                prefer_librosa=(backend != "dsp"),
+            )
 
         if need_notes or need_chords:
             chosen = backend

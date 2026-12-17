@@ -6,6 +6,7 @@ Logs/progress remain on stderr.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib.util
 import json
@@ -172,9 +173,18 @@ def _separate_audio_separator(
     from audio_separator.separator import Separator  # type: ignore
 
     chosen_model = model_name or "htdemucs_6s.yaml"
-    sep = Separator(output_dir=str(output_dir), output_format="FLAC")
-    sep.load_model(model_filename=chosen_model)
-    produced = sep.separate(str(audio_path))
+    model_cache = Path.home() / ".cache" / "audio-separator-models"
+    model_cache.mkdir(parents=True, exist_ok=True)
+    with contextlib.redirect_stdout(sys.stderr):
+        sep = Separator(
+            model_file_dir=str(model_cache),
+            output_dir=str(output_dir),
+            output_format="FLAC",
+            sample_rate=48000,
+            use_soundfile=True,
+        )
+        sep.load_model(model_filename=chosen_model)
+        produced = sep.separate(str(audio_path))
     wanted = set(requested_stems) if requested_stems else None
     out_paths: dict[str, str] = {}
     for item in produced:
