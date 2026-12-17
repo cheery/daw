@@ -5,6 +5,8 @@ import argparse
 import io
 import json
 import os
+import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -19,6 +21,7 @@ import numpy as np
 from daw_adapters import default_registry
 from daw_core import (
     AdapterRegistry,
+    AnalyzeRequest,
     ChordEvent,
     DawError,
     LyricEvent,
@@ -384,11 +387,127 @@ class DawWebApp:
     def bounce(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             p = self._sync_from_disk()
-            return p.bounce(
+            rep = p.bounce(
                 start_bar=int(body.get("start_bar", 1)),
                 end_bar=int(body["end_bar"]) if body.get("end_bar") is not None else None,
                 export_stems=bool(body.get("export_stems", False)),
             )
+            out_name = Path(rep["output"]).name
+            rep["filename"] = out_name
+            rep["download_url"] = f"/api/bounces/{urllib.parse.quote(out_name)}"
+            return rep
+
+    def read_bounce_file(self, filename: str) -> tuple[bytes, str]:
+        safe_name = Path(filename).name
+        if not safe_name or safe_name != filename or "/" in filename or "\\" in filename or ".." in filename:
+            raise FileNotFoundError(f"Invalid bounce filename: {filename!r}")
+        with self._lock:
+            p = self._sync_from_disk()
+            target = (p.bounces_dir / safe_name).resolve()
+            if not target.is_file() or not target.is_relative_to(p.bounces_dir.resolve()):
+                raise FileNotFoundError(f"Bounce file not found: {safe_name!r}")
+            ctype = "audio/flac" if target.suffix.lower() == ".flac" else "audio/wav"
+            return target.read_bytes(), ctype
+
+    def ingest_audio_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        filename: str = "upload.wav",
+        track_id: str | None = None,
+        name: str | None = None,
+        role: str = "guitar",
+        start_bar: int = 1,
+        end_bar: int | None = None,
+        pin: bool = True,
+        transcribe: bool = False,
+        transcriber_backend: str = "dsp",
+    ) -> dict[str, Any]:
+        if not raw_bytes:
+            raise ValueError("Uploaded audio body is empty")
+        suffix = Path(filename).suffix.lower() or ".wav"
+        if suffix not in {".wav", ".flac", ".mp3", ".ogg", ".m4a"}:
+            raise ValueError(f"Unsupported audio file extension: {suffix!r}")
+
+        stem_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(filename).stem).strip("_").lower() or "seed"
+        tid = track_id or stem_slug
+        display_name = name or Path(filename).stem or tid
+
+        with self._lock:
+            p = self._sync_from_disk()
+            # Avoid colliding with an existing pinned track ID if auto-generated
+            if track_id is None:
+                base_tid = tid
+                n = 2
+                while any(t.id == tid for t in p.data.tracks):
+                    tid = f"{base_tid}_{n}"
+                    n += 1
+
+            with tempfile.TemporaryDirectory(prefix="daw-web-ingest-") as tmpdir:
+                tmp_audio = Path(tmpdir) / f"upload{suffix}"
+                tmp_audio.write_bytes(raw_bytes)
+                clip = p.ingest_audio_seed(
+                    tmp_audio,
+                    track_id=tid,
+                    name=display_name,
+                    role=role,
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    pin=pin,
+                )
+                notes_count = 0
+                if transcribe:
+                    trans = p.registry.get_analyzer("transcriber")
+                    t_res = trans.analyze(
+                        AnalyzeRequest(
+                            audio_path=tmp_audio,
+                            tasks=["beats", "notes"],
+                            params={
+                                "backend": transcriber_backend,
+                                "beat_grid": p.beat_grid,
+                                "role": role,
+                                "tick_offset": p.beat_grid.bar_to_tick(clip.start_bar),
+                            },
+                        )
+                    )
+                    t0, t1 = p.beat_grid.bar_range_to_ticks(clip.start_bar, clip.end_bar)
+                    sub_notes = [n for n in t_res.notes if t0 <= n.start_tick < t1]
+                    p.edit_symbolic(tid, clip.start_bar, clip.end_bar, notes=sub_notes)
+                    notes_count = len(sub_notes)
+            self._save_project(p)
+            return {"track_id": tid, "clip": clip.to_dict(), "notes_transcribed": notes_count, "project": self.get_project_payload()}
+
+    def plan_region(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            plan_out = p.plan_region(
+                track_id,
+                int(body["start_bar"]),
+                int(body["end_bar"]),
+                adapter=body.get("adapter"),
+                params=body.get("params"),
+                seed=body.get("seed"),
+            )
+            self._save_project(p)
+            return {"plan": plan_out, "project": self.get_project_payload()}
+
+    def explode_mix(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            rep = p.explode_mix(
+                audio_path=body.get("audio_path"),
+                source_track_id=body.get("source_track_id"),
+                start_bar=int(body.get("start_bar", 1)),
+                end_bar=int(body["end_bar"]) if body.get("end_bar") is not None else None,
+                separator_params=body.get("separator_params"),
+                transcriber_params=body.get("transcriber_params"),
+                warp_to_grid_enabled=bool(body.get("warp_to_grid", True)),
+                transcribe=bool(body.get("transcribe", True)),
+                update_chords=bool(body.get("update_chords", False)),
+                mute_source_track=bool(body.get("mute_source_track", True)),
+            )
+            self._save_project(p)
+            return {"report": rep, "project": self.get_project_payload()}
 
     def list_revisions(self) -> dict[str, Any]:
         with self._lock:
@@ -521,6 +640,15 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                     return
 
                 parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/") if p]
+                if len(parts) == 3 and parts[0] == "api" and parts[1] == "bounces":
+                    data, ctype = app.read_bounce_file(parts[2])
+                    self._send_bytes(
+                        data,
+                        ctype,
+                        extra_headers={"Content-Disposition": f'attachment; filename="{Path(parts[2]).name}"'},
+                    )
+                    return
+
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "tracks":
                     track_id, sub = parts[2], parts[3]
                     sb = int(query["start_bar"][0]) if "start_bar" in query else 1
@@ -544,10 +672,32 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
             try:
+                if path == "/api/ingest":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_audio = self.rfile.read(length) if length > 0 else b""
+                    out = app.ingest_audio_bytes(
+                        raw_audio,
+                        filename=query.get("filename", ["upload.wav"])[0],
+                        track_id=query["track_id"][0] if "track_id" in query and query["track_id"][0] else None,
+                        name=query["name"][0] if "name" in query and query["name"][0] else None,
+                        role=query.get("role", ["guitar"])[0],
+                        start_bar=int(query.get("start_bar", ["1"])[0]),
+                        end_bar=int(query["end_bar"][0]) if "end_bar" in query and query["end_bar"][0] else None,
+                        pin=query.get("pin", ["1"])[0] not in {"0", "false", "False"},
+                        transcribe=query.get("transcribe", ["0"])[0] in {"1", "true", "True"},
+                        transcriber_backend=query.get("transcriber_backend", ["dsp"])[0],
+                    )
+                    self._send_json(out, status=HTTPStatus.CREATED)
+                    return
+
                 body = self._read_json_body()
                 if path == "/api/tracks":
                     self._send_json(app.add_track(body), status=HTTPStatus.CREATED)
+                    return
+                if path == "/api/explode":
+                    self._send_json(app.explode_mix(body))
                     return
                 if path == "/api/chords":
                     self._send_json(app.update_chords(body))
@@ -569,6 +719,15 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                     return
 
                 parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/") if p]
+                if len(parts) == 3 and parts[0] == "api" and parts[1] == "bounces":
+                    data, ctype = app.read_bounce_file(parts[2])
+                    self._send_bytes(
+                        data,
+                        ctype,
+                        extra_headers={"Content-Disposition": f'attachment; filename="{Path(parts[2]).name}"'},
+                    )
+                    return
+
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "tracks":
                     track_id, action = parts[2], parts[3]
                     if action == "mix":
@@ -588,6 +747,9 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                         return
                     if action == "render":
                         self._send_json(app.render_region(track_id, body))
+                        return
+                    if action == "plan":
+                        self._send_json(app.plan_region(track_id, body))
                         return
                     if action == "inpaint":
                         self._send_json(app.inpaint_region(track_id, body))

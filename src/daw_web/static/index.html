@@ -36,24 +36,37 @@
         <span>..</span>
         <input id="sel-end" type="number" min="2" value="5" />
       </div>
+      <div class="range-box" title="Timeline zoom (or Ctrl+Wheel)">
+        <span>Zoom</span>
+        <input id="zoom-slider" type="range" min="1" max="4" step="0.25" value="1" class="slider-mini" />
+        <span id="zoom-label">100%</span>
+      </div>
       <button id="btn-undo" class="btn" title="Undo (Ctrl+Z)">↶ Undo</button>
       <button id="btn-redo" class="btn" title="Redo (Ctrl+Y)">↷ Redo</button>
+      <button id="btn-ingest" class="btn" title="Ingest WAV/FLAC/MP3 audio onto beat grid">+ Ingest</button>
+      <input id="file-ingest" type="file" accept=".wav,.flac,.mp3,.ogg,.m4a,audio/*" class="hidden" />
       <button id="btn-add-track" class="btn">+ Track</button>
       <button id="btn-bounce" class="btn btn-accent">Bounce</button>
+      <a id="bounce-download" class="btn btn-download hidden" download>⬇ Mix</a>
     </div>
   </header>
 
   <div id="conflicts-banner" class="conflicts-banner hidden"></div>
 
   <main class="workspace">
-    <section class="arrange">
+    <section class="arrange" id="arrange-dropzone">
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-card">Drop WAV / FLAC / MP3 audio to ingest onto the beat grid</div>
+      </div>
       <div class="ruler-row">
         <div class="track-header-spacer">
           <span class="muted">Tracks</span>
-          <span class="muted small">Drag timeline to select bars</span>
+          <span class="muted small">Drag timeline to select • Drop audio to ingest</span>
         </div>
-        <div class="ruler-wrap">
-          <canvas id="ruler-canvas" height="54"></canvas>
+        <div id="ruler-scroll" class="ruler-wrap">
+          <div id="ruler-inner" class="timeline-inner">
+            <canvas id="ruler-canvas" height="54"></canvas>
+          </div>
         </div>
       </div>
       <div id="tracks-container" class="tracks-container"></div>
@@ -79,7 +92,7 @@
               <option value="4">1 bar</option>
             </select>
           </label>
-          <span class="muted small">Click grid to add/delete note • Saves into selected bar range</span>
+          <span class="muted small">Click empty to add • Drag note to move • Drag right edge to resize • Right-click to delete</span>
           <div class="drawer-spacer"></div>
           <button id="btn-save-notes" class="btn btn-primary">Save Notes (Selected Bars)</button>
         </div>

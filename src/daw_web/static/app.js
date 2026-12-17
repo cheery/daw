@@ -21,10 +21,13 @@
     selStart: 1,
     selEnd: 5,
     dragAnchorBar: null,
+    zoom: 1.0,
+    scrollLeft: 0,
     // Piano roll state for selected track
     symbolic: { notes: [], lyrics: [], abc: "" },
     prMinPitch: 36, // C2
     prMaxPitch: 84, // C6
+    prDrag: null,   // { mode: 'move' | 'resize', note, origStartTick, origDurTicks, origPitch, startX, startY }
     // WebAudio playback engine
     audioCtx: null,
     buffers: new Map(), // trackId -> { key, buffer }
@@ -43,6 +46,14 @@
   const elConflicts = document.getElementById("conflicts-banner");
   const elTracks = document.getElementById("tracks-container");
   const elRuler = document.getElementById("ruler-canvas");
+  const elRulerScroll = document.getElementById("ruler-scroll");
+  const elRulerInner = document.getElementById("ruler-inner");
+  const elZoomSlider = document.getElementById("zoom-slider");
+  const elZoomLabel = document.getElementById("zoom-label");
+  const elBounceDownload = document.getElementById("bounce-download");
+  const elDropzone = document.getElementById("arrange-dropzone");
+  const elDropOverlay = document.getElementById("drop-overlay");
+  const elFileIngest = document.getElementById("file-ingest");
   const elClockBB = document.getElementById("clock-barbeat");
   const elClockSec = document.getElementById("clock-sec");
   const elSelStart = document.getElementById("sel-start");
@@ -541,6 +552,67 @@
 
   // ── UI Rendering & Interactions ─────────────────────────────────────
 
+  function applyZoomLayout() {
+    const pct = `${Math.round(state.zoom * 100)}%`;
+    elZoomLabel.textContent = pct;
+    elRulerInner.style.width = pct;
+    for (const inner of document.querySelectorAll(".track-lane-inner")) {
+      inner.style.width = pct;
+    }
+    syncHorizontalScroll(state.scrollLeft, null);
+    drawRuler();
+    drawAllTrackCanvases();
+  }
+
+  function syncHorizontalScroll(left, sourceEl) {
+    state.scrollLeft = left;
+    if (sourceEl !== elRulerScroll) elRulerScroll.scrollLeft = left;
+    for (const wrap of document.querySelectorAll(".track-lane-wrap")) {
+      if (wrap !== sourceEl) wrap.scrollLeft = left;
+    }
+  }
+
+  function openDrawerTab(tabName) {
+    for (const b of document.querySelectorAll(".tab")) {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    }
+    for (const p of document.querySelectorAll(".tab-panel")) {
+      p.classList.toggle("active", p.id === `tab-${tabName}`);
+    }
+    if (tabName === "piano-roll") drawPianoRoll();
+  }
+
+  async function uploadIngestFile(file) {
+    if (!file) return;
+    const role = window.prompt(
+      `Ingest "${file.name}" at bar ${state.selStart} — Track role (guitar, lead_vocal, bass, drums, keys, synth, other):`,
+      "guitar"
+    );
+    if (role === null) return;
+    const qs = new URLSearchParams({
+      filename: file.name,
+      role: role.trim() || "guitar",
+      start_bar: String(state.selStart),
+      pin: "1",
+      transcribe: "1",
+      transcriber_backend: "dsp",
+    });
+    showToast(`Ingesting ${file.name} at bar ${state.selStart}…`);
+    const res = await fetch(`/api/ingest?${qs.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || `Ingest failed (HTTP ${res.status})`, true);
+      return;
+    }
+    showToast(`Ingested ${file.name} -> track "${data.track_id}" (pinned bars ${data.clip.start_bar}..${data.clip.end_bar})`);
+    state.selectedTrackId = data.track_id;
+    await refreshProject(true);
+  }
+
   function syncSelectionInputs() {
     const maxEnd = totalBarsCount() + 1;
     state.selStart = Math.max(1, Math.min(state.selStart, maxEnd - 1));
@@ -645,12 +717,16 @@
           </div>
           <div class="track-controls-row">
             ${takeSelectHtml}
+            <button class="btn btn-xs" data-act="plan" title="Plan symbolic score.abc (YuE2)">Plan</button>
             <button class="btn btn-xs" data-act="render" title="Render selected bars">Render</button>
-            <button class="btn btn-xs" data-act="inpaint" title="Inpaint selected bars (DSP)">Inpaint</button>
+            <button class="btn btn-xs" data-act="inpaint" title="Inpaint selected bars">Inpaint</button>
+            <button class="btn btn-xs" data-act="explode" title="Explode track into beat-aligned stems">Explode</button>
           </div>
         </div>
         <div class="track-lane-wrap">
-          <canvas class="track-canvas" data-track="${track.id}" height="86"></canvas>
+          <div class="timeline-inner track-lane-inner" style="width:${Math.round(state.zoom * 100)}%">
+            <canvas class="track-canvas" data-track="${track.id}" height="86"></canvas>
+          </div>
         </div>
       `;
 
@@ -733,6 +809,27 @@
         });
       }
 
+      header.querySelector('[data-act="plan"]').addEventListener("click", async () => {
+        const style = window.prompt(`YuE2 style prompt for planning "${track.name}":`, track.identity.prompt || `${track.role}, ${state.project.bpm} BPM`);
+        if (style === null) return;
+        const lyrics = window.prompt("Lyrics (or [Instrumental]):", "[Instrumental]");
+        if (lyrics === null) return;
+        showToast(`Planning score.abc for ${track.name} [${state.selStart}..${state.selEnd})…`);
+        await api(`/api/tracks/${encodeURIComponent(track.id)}/plan`, {
+          method: "POST",
+          body: JSON.stringify({
+            start_bar: state.selStart,
+            end_bar: state.selEnd,
+            adapter: "yue2",
+            params: { style, lyrics },
+          }),
+        });
+        showToast(`Planned score.abc for ${track.name}`);
+        state.selectedTrackId = track.id;
+        await refreshProject(false);
+        openDrawerTab("abc");
+      });
+
       header.querySelector('[data-act="render"]').addEventListener("click", async () => {
         showToast(`Rendering ${track.name} [${state.selStart}..${state.selEnd})…`);
         await api(`/api/tracks/${encodeURIComponent(track.id)}/render`, {
@@ -758,6 +855,33 @@
         showToast(`Inpainted ${track.name} [${state.selStart}..${state.selEnd})`);
         await refreshProject(true);
       });
+
+      header.querySelector('[data-act="explode"]').addEventListener("click", async () => {
+        const backend = window.prompt(
+          `Explode "${track.name}" into stems — backend ('auto' for neural HTDemucs/BasicPitch or 'dsp' for fast CPU):`,
+          "auto"
+        );
+        if (!backend) return;
+        showToast(`Exploding ${track.name} (${backend})…`);
+        const res = await api("/api/explode", {
+          method: "POST",
+          body: JSON.stringify({
+            source_track_id: track.id,
+            start_bar: 1,
+            end_bar: totalBarsCount() + 1,
+            separator_params: { backend: backend.trim() },
+            transcriber_params: { backend: backend.trim() },
+          }),
+        });
+        const count = Object.keys((res.report && res.report.stems) || {}).length;
+        showToast(`Exploded ${track.name} into ${count} beat-aligned stems`);
+        await refreshProject(true);
+      });
+
+      // Synchronized horizontal scrolling across track lanes and ruler
+      const laneWrap = row.querySelector(".track-lane-wrap");
+      laneWrap.scrollLeft = state.scrollLeft;
+      laneWrap.addEventListener("scroll", () => syncHorizontalScroll(laneWrap.scrollLeft, laneWrap));
 
       // Timeline drag selection
       const canvas = row.querySelector("canvas.track-canvas");
@@ -832,46 +956,130 @@
     if (state.isPlaying) startPlayback(state.playheadSec);
   });
 
-  // ── Piano Roll Click-to-Add / Delete ────────────────────────────────
+  // ── Piano Roll Interactive Drag (Move, Resize, Add, Right-Click Delete) ─
 
-  elPRCanvas.addEventListener("click", (ev) => {
-    if (!state.project || !state.selectedTrackId) return;
+  function prEventToCoords(ev) {
     const rect = elPRCanvas.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const y = ev.clientY - rect.top;
     const keyW = 40;
-    if (x < keyW) return;
     const gridW = Math.max(10, rect.width - keyW);
     const nBars = totalBarsCount();
-    const ppq = state.project.ppq || 960;
+    const ppq = (state.project && state.project.ppq) || 960;
     const ticksPerBar = ppq * 4;
     const stepTicks = ppq / 4; // 1/16th grid
-
     const rawTick = ((x - keyW) / gridW) * nBars * ticksPerBar;
     const snappedTick = Math.max(0, Math.floor(rawTick / stepTicks) * stepTicks);
-
     const rows = state.prMaxPitch - state.prMinPitch + 1;
     const pitch = state.prMaxPitch - Math.floor((y / Math.max(1, rect.height)) * rows);
-    if (pitch < state.prMinPitch || pitch > state.prMaxPitch) return;
+    const ticksPerPx = (nBars * ticksPerBar) / gridW;
+    return { x, y, keyW, rawTick, snappedTick, pitch, stepTicks, ticksPerPx };
+  }
 
-    const existingIdx = (state.symbolic.notes || []).findIndex(
-      (n) => n.pitch === pitch && snappedTick >= n.start_tick && snappedTick < n.start_tick + n.duration_ticks
-    );
-    if (existingIdx >= 0) {
-      state.symbolic.notes.splice(existingIdx, 1);
+  function hitTestNote(coords) {
+    const notes = state.symbolic.notes || [];
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i];
+      if (n.pitch !== coords.pitch) continue;
+      if (coords.rawTick >= n.start_tick && coords.rawTick <= n.start_tick + n.duration_ticks) {
+        const rightDistPx = (n.start_tick + n.duration_ticks - coords.rawTick) / Math.max(1e-6, coords.ticksPerPx);
+        return { index: i, note: n, edge: rightDistPx <= 8 };
+      }
+    }
+    return null;
+  }
+
+  elPRCanvas.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    if (!state.project || !state.selectedTrackId) return;
+    const coords = prEventToCoords(ev);
+    if (coords.x < coords.keyW) return;
+    const hit = hitTestNote(coords);
+    if (hit) {
+      state.symbolic.notes.splice(hit.index, 1);
+      drawPianoRoll();
+    }
+  });
+
+  elPRCanvas.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || !state.project || !state.selectedTrackId) return;
+    const coords = prEventToCoords(ev);
+    if (coords.x < coords.keyW || coords.pitch < state.prMinPitch || coords.pitch > state.prMaxPitch) return;
+
+    const hit = hitTestNote(coords);
+    if (hit) {
+      if (ev.shiftKey) {
+        state.symbolic.notes.splice(hit.index, 1);
+        drawPianoRoll();
+        return;
+      }
+      state.prDrag = {
+        mode: hit.edge ? "resize" : "move",
+        note: hit.note,
+        origStartTick: hit.note.start_tick,
+        origDurTicks: hit.note.duration_ticks,
+        origPitch: hit.note.pitch,
+        startTickAtDown: coords.snappedTick,
+        lastPreviewPitch: hit.note.pitch,
+      };
+      return;
+    }
+
+    // Add a new note on empty grid cell and allow immediate resize/drag
+    const ppq = state.project.ppq || 960;
+    const durBeats = parseFloat(elPRDur.value) || 1.0;
+    const durTicks = Math.max(coords.stepTicks, Math.round(durBeats * ppq));
+    const newNote = {
+      id: `pr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      start_tick: coords.snappedTick,
+      duration_ticks: durTicks,
+      pitch: coords.pitch,
+      velocity: 96,
+    };
+    state.symbolic.notes.push(newNote);
+    previewPitch(coords.pitch);
+    state.prDrag = {
+      mode: "move",
+      note: newNote,
+      origStartTick: newNote.start_tick,
+      origDurTicks: newNote.duration_ticks,
+      origPitch: newNote.pitch,
+      startTickAtDown: coords.snappedTick,
+      lastPreviewPitch: newNote.pitch,
+    };
+    drawPianoRoll();
+  });
+
+  elPRCanvas.addEventListener("mousemove", (ev) => {
+    if (!state.project || !state.selectedTrackId) return;
+    const coords = prEventToCoords(ev);
+    if (!state.prDrag) {
+      const hit = coords.x >= coords.keyW ? hitTestNote(coords) : null;
+      elPRCanvas.style.cursor = hit ? (hit.edge ? "ew-resize" : "grab") : "pointer";
+      return;
+    }
+    const d = state.prDrag;
+    const deltaTicks = coords.snappedTick - d.startTickAtDown;
+    if (d.mode === "resize") {
+      elPRCanvas.style.cursor = "ew-resize";
+      d.note.duration_ticks = Math.max(coords.stepTicks, d.origDurTicks + deltaTicks);
     } else {
-      const durBeats = parseFloat(elPRDur.value) || 1.0;
-      const durTicks = Math.max(stepTicks, Math.round(durBeats * ppq));
-      state.symbolic.notes.push({
-        id: `pr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        start_tick: snappedTick,
-        duration_ticks: durTicks,
-        pitch,
-        velocity: 96,
-      });
-      previewPitch(pitch);
+      elPRCanvas.style.cursor = "grabbing";
+      d.note.start_tick = Math.max(0, d.origStartTick + deltaTicks);
+      const clampedPitch = Math.max(state.prMinPitch, Math.min(state.prMaxPitch, coords.pitch));
+      if (clampedPitch !== d.note.pitch) {
+        d.note.pitch = clampedPitch;
+        if (clampedPitch !== d.lastPreviewPitch) {
+          d.lastPreviewPitch = clampedPitch;
+          previewPitch(clampedPitch);
+        }
+      }
     }
     drawPianoRoll();
+  });
+
+  window.addEventListener("mouseup", () => {
+    state.prDrag = null;
   });
 
   document.getElementById("btn-save-notes").addEventListener("click", async () => {
@@ -977,26 +1185,84 @@
   document.getElementById("btn-bounce").addEventListener("click", async () => {
     showToast("Bouncing stereo mix…");
     const rep = await api("/api/bounce", { method: "POST", body: JSON.stringify({ export_stems: false }) });
-    showToast(`Bounced ${rep.metrics.duration_sec}s mix (peak ${rep.metrics.peak_dbfs} dBFS) -> ${rep.output}`);
+    if (rep.download_url) {
+      elBounceDownload.href = rep.download_url;
+      elBounceDownload.download = rep.filename || "mix.wav";
+      elBounceDownload.textContent = `⬇ ${rep.filename || "Mix"}`;
+      elBounceDownload.classList.remove("hidden");
+    }
+    showToast(`Bounced ${rep.metrics.duration_sec}s mix (peak ${rep.metrics.peak_dbfs} dBFS)`);
+  });
+
+  // Zoom & Drag-Drop Audio Ingest
+  elZoomSlider.addEventListener("input", () => {
+    state.zoom = parseFloat(elZoomSlider.value) || 1.0;
+    applyZoomLayout();
+  });
+  elDropzone.addEventListener("wheel", (ev) => {
+    if (!ev.ctrlKey) return;
+    ev.preventDefault();
+    const next = Math.max(1, Math.min(4, state.zoom + (ev.deltaY < 0 ? 0.25 : -0.25)));
+    state.zoom = Math.round(next * 4) / 4;
+    elZoomSlider.value = String(state.zoom);
+    applyZoomLayout();
+  }, { passive: false });
+
+  document.getElementById("btn-ingest").addEventListener("click", () => elFileIngest.click());
+  elFileIngest.addEventListener("change", () => {
+    if (elFileIngest.files && elFileIngest.files[0]) {
+      uploadIngestFile(elFileIngest.files[0]);
+      elFileIngest.value = "";
+    }
+  });
+
+  let dragDepth = 0;
+  elDropzone.addEventListener("dragenter", (ev) => {
+    ev.preventDefault();
+    dragDepth += 1;
+    elDropOverlay.classList.remove("hidden");
+  });
+  elDropzone.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+  });
+  elDropzone.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) elDropOverlay.classList.add("hidden");
+  });
+  elDropzone.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    dragDepth = 0;
+    elDropOverlay.classList.add("hidden");
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) uploadIngestFile(file);
   });
 
   // Drawer tabs
   for (const tabBtn of document.querySelectorAll(".tab")) {
-    tabBtn.addEventListener("click", () => {
-      for (const b of document.querySelectorAll(".tab")) b.classList.remove("active");
-      for (const p of document.querySelectorAll(".tab-panel")) p.classList.remove("active");
-      tabBtn.classList.add("active");
-      document.getElementById(`tab-${tabBtn.dataset.tab}`).classList.add("active");
-      if (tabBtn.dataset.tab === "piano-roll") drawPianoRoll();
-    });
+    tabBtn.addEventListener("click", () => openDrawerTab(tabBtn.dataset.tab));
   }
 
-  // Spacebar toggles play/pause (when not typing in inputs)
-  window.addEventListener("keydown", (ev) => {
-    if (ev.code === "Space" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+  // Keyboard shortcuts: Space (play/pause), Ctrl+Z (undo), Ctrl+Y / Ctrl+Shift+Z (redo)
+  window.addEventListener("keydown", async (ev) => {
+    if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+    if (ev.code === "Space") {
       ev.preventDefault();
       if (state.isPlaying) pausePlayback();
       else startPlayback(state.playheadSec);
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z" && !ev.shiftKey) {
+      ev.preventDefault();
+      if (state.project && state.project.can_undo) {
+        const res = await api("/api/undo", { method: "POST", body: JSON.stringify({ steps: 1 }) });
+        showToast(`Undid to rev ${res.revision}`);
+        await refreshProject(true);
+      }
+    } else if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === "y" || (ev.key.toLowerCase() === "z" && ev.shiftKey))) {
+      ev.preventDefault();
+      if (state.project && state.project.can_redo) {
+        const res = await api("/api/redo", { method: "POST", body: JSON.stringify({ steps: 1 }) });
+        showToast(`Redid to rev ${res.revision}`);
+        await refreshProject(true);
+      }
     }
   });
 

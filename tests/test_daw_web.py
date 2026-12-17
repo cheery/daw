@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 
 from daw_adapters import default_registry
-from daw_core import ChordEvent, Project
+from daw_core import ChordEvent, GenerateRequest, PlanResult, Project, RenderResult
+from daw_core.store import write_audio_file
 from daw_web import create_server
 
 
@@ -190,10 +191,20 @@ def test_daw_web_static_api_audio_pins_and_external_reload(web_server):
     )
     assert status == 200
 
-    # 8. Bounce
+    # 8. Bounce + download endpoint + path-traversal rejection
     status, raw, _ = _http_request(base_url + "/api/bounce", method="POST", body={"export_stems": False})
     assert status == 200
-    assert json.loads(raw)["metrics"]["samples"] == 384000
+    bounce_data = json.loads(raw)
+    assert bounce_data["metrics"]["samples"] == 384000
+    assert bounce_data["download_url"].startswith("/api/bounces/")
+
+    status, dl_bytes, dl_headers = _http_request(base_url + bounce_data["download_url"])
+    assert status == 200
+    assert dl_bytes[:4] == b"RIFF"
+    assert "attachment" in dl_headers.get("Content-Disposition", "")
+
+    status, _, _ = _http_request(base_url + "/api/bounces/..%2Fproject.json")
+    assert status == 404
 
     # 9. External CLI/MCP modification on disk is automatically picked up by daw_web!
     ext_proj = Project.open(proj_dir, registry=default_registry())
@@ -205,3 +216,82 @@ def test_daw_web_static_api_audio_pins_and_external_reload(web_server):
     reloaded = json.loads(raw)
     assert reloaded["revision"] == new_rev
     assert reloaded["chords"][0]["symbol"] == "Em9"
+
+
+def test_daw_web_ingest_plan_and_explode_endpoints(tmp_path):
+    import numpy as np
+
+    class FakePlannerGen:
+        name = "fake_planner"
+        requires_gpu = False
+
+        def plan(self, req: GenerateRequest) -> PlanResult:
+            return PlanResult(abc='X:1\nM:4/4\nL:1/16\nK:G\nV: Vocal\n"Gmaj7"G16|\n', adapter=self.name, seed=req.seed)
+
+        def generate(self, req: GenerateRequest) -> RenderResult:
+            return RenderResult(audio=np.zeros((req.duration_samples, 2), dtype=np.float32), sample_rate=req.sample_rate, adapter=self.name)
+
+    reg = default_registry()
+    reg.register_generator(FakePlannerGen())
+    proj_dir = tmp_path / "web-ux.daw"
+    srv = create_server(proj_dir, host="127.0.0.1", port=0, registry=reg, init_if_missing=True, name="UX Test", bpm=120.0, key="G")
+    host, port = srv.server_address
+    base_url = f"http://{host}:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. Binary upload to POST /api/ingest
+        wav_path = tmp_path / "riff.wav"
+        t = np.arange(48000 * 4, dtype=np.float32) / 48000.0
+        sig = (0.25 * np.sin(2.0 * np.pi * 196.0 * t)).astype(np.float32)
+        write_audio_file(wav_path, np.stack([sig, sig], axis=-1), 48000)
+
+        req_ing = urllib.request.Request(
+            f"{base_url}/api/ingest?filename=riff.wav&role=guitar&start_bar=1&pin=1&transcribe=1&transcriber_backend=dsp",
+            data=wav_path.read_bytes(),
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ing, timeout=15) as resp:
+            assert resp.status == 201
+            ing = json.loads(resp.read())
+            assert ing["track_id"] == "riff"
+            assert ing["clip"]["start_bar"] == 1 and ing["clip"]["end_bar"] == 3
+
+        # 2. Plan symbolic score.abc via POST /api/tracks/<id>/plan
+        status, _, _ = _http_request(
+            f"{base_url}/api/tracks",
+            method="POST",
+            body={"track_id": "draft", "name": "Draft", "role": "other", "adapter": "fake_planner"},
+        )
+        assert status == 201
+
+        status, raw, _ = _http_request(
+            f"{base_url}/api/tracks/draft/plan",
+            method="POST",
+            body={"start_bar": 1, "end_bar": 3, "adapter": "fake_planner", "seed": 42},
+        )
+        assert status == 200
+        plan_resp = json.loads(raw)
+        assert '"Gmaj7"G16|' in plan_resp["plan"]["abc"]
+
+        # 3. Explode track via POST /api/explode
+        status, raw, _ = _http_request(
+            f"{base_url}/api/explode",
+            method="POST",
+            body={
+                "source_track_id": "riff",
+                "start_bar": 1,
+                "end_bar": 3,
+                "separator_params": {"backend": "dsp"},
+                "transcriber_params": {"backend": "dsp"},
+            },
+        )
+        assert status == 200
+        exp = json.loads(raw)
+        assert exp["report"]["muted_source"] is True
+        assert "bass" in exp["report"]["stems"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
