@@ -1261,6 +1261,11 @@
   if (elSiPreset) {
     elSiPreset.addEventListener("change", () => {
       if (elSiCaption) elSiCaption.value = elSiPreset.value;
+      const isVoc = elSiPreset.value.includes("singing voice") || elSiPreset.value.includes("vocals");
+      if (elSiCfg) elSiCfg.value = isVoc ? "2.5" : "2.0";
+      const siLang = document.getElementById("si-lang");
+      if (siLang && elSiPreset.value.includes("in finnish")) siLang.value = "fi";
+      else if (siLang && elSiPreset.value.includes("in english")) siLang.value = "en";
     });
   }
 
@@ -1308,9 +1313,12 @@
         };
         if (elSiRef && elSiRef.value) params.reference_audio = elSiRef.value;
         if (elSiLora && elSiLora.value) params.lora_path = elSiLora.value;
-        if (elAiLyrics && elAiLyrics.value.trim()) {
-          params.lyrics = elAiLyrics.value.trim();
-          params.vocal_language = (elAiLang && elAiLang.value) || "fi";
+        const siLyricsEl = document.getElementById("si-lyrics");
+        const siLangEl = document.getElementById("si-lang");
+        const rawLyrics = (siLyricsEl && siLyricsEl.value.trim()) || (elAiLyrics && elAiLyrics.value.trim()) || "";
+        if (rawLyrics) {
+          params.lyrics = rawLyrics.startsWith("[") ? rawLyrics : `[Verse]\n${rawLyrics}`;
+          params.vocal_language = (siLangEl && siLangEl.value) || (elAiLang && elAiLang.value) || "fi";
         }
         await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/render`, {
           method: "POST",

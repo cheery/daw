@@ -189,7 +189,8 @@
             <option value="solo bright expressive brass trumpet, solo horn only, clean studio recording">🎺 Trumpet</option>
             <option value="solo warm wooden clarinet, smooth woodwind only, clean studio recording">🎷 Clarinet</option>
             <option value="solo expressive clean electric guitar melody, warm tone, guitar only, clean studio recording">🎸 Clean Guitar</option>
-            <option value="solo expressive Finnish singing voice, clear intimate human vocals only, a cappella">🎤 Finnish Vocals</option>
+            <option value="solo expressive female pop singing voice in finnish, clean dry studio acapella vocals only, no instruments">🎤 Finnish Vocals</option>
+            <option value="solo expressive female alto pop singing voice in english, clean dry studio acapella vocals only, no instruments">🎤 English Vocals</option>
           </select>
           <input id="si-caption" type="text" class="select-ctrl" style="flex:1;min-width:140px;" value="solo expressive acoustic violin, bowed strings only, clean studio recording" title="Input 1: Timbre caption" />
           <select id="si-ref" class="select-mini" title="Optional Input 1: Reference audio clip">
@@ -203,6 +204,19 @@
           </label>
           <button id="btn-save-notes" class="btn">Save Notes</button>
           <button id="btn-render-super" class="btn btn-primary" title="Save Piano Roll notes & render via Super-Instrument LoRA on local Arc XPU">🎻 Render Super-Inst</button>
+        </div>
+        <div class="panel-toolbar" style="padding-top:4px;gap:6px;">
+          <label style="white-space:nowrap;">Lyrics
+            <select id="si-lang" class="select-mini" title="Vocal language">
+              <option value="fi" selected>fi</option>
+              <option value="en">en</option>
+              <option value="de">de</option>
+              <option value="it">it</option>
+              <option value="es">es</option>
+              <option value="unknown">auto</option>
+            </select>
+          </label>
+          <input id="si-lyrics" type="text" class="select-ctrl" style="flex:1;" placeholder="Kirjoita laulun sanat tähän (jätä tyhjäksi instrumentaalille) — esim: Onko oikein kysyä miksi minut on tehty näin" title="Input 2: Lyrics sung along the Piano Roll melody" />
         </div>
         <div class="piano-roll-wrap">
           <canvas id="piano-roll-canvas" height="230"></canvas>
