@@ -434,6 +434,23 @@ def _gtsinger_singer_caption(lang_name: str, singer_id: str, meta: dict[str, str
     )
 
 
+def _probe_wav_duration_sec(wav_path: Path) -> float:
+    """Fast WAV duration probe using header metadata only (avoids full decode/resample over FUSE)."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(wav_path))
+        if info.samplerate > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    import wave
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        return float(wf.getnframes()) / float(max(1, sr))
+
+
 def discover_gtsinger_pairs(
     gtsinger_root: Path | str,
     *,
@@ -450,12 +467,13 @@ def discover_gtsinger_pairs(
     sample_rate: int = 48000,
 ) -> tuple[list[TrainingPair], list[TrainingPair]]:
     """Scan GTSinger `<Lang>/<Singer>/<Tech>/<Song>/<Group>/XXXX.{wav,json}` into disjoint solo vocal pairs."""
+    from concurrent.futures import ThreadPoolExecutor
+
     root = Path(gtsinger_root)
     rng = random.Random(seed)
 
-    # Group valid utterance records by singer_key -> song_id -> list[rec]
-    by_singer: dict[str, dict[str, list[dict[str, Any]]]] = {}
-
+    # Collect candidate (lang_name, lang_code, json_path, wav_path, rel_parts)
+    candidates: list[tuple[str, str, Path, Path, tuple[str, ...]]] = []
     for lang_name in languages:
         lang_dir = root / lang_name
         if not lang_dir.is_dir():
@@ -463,45 +481,54 @@ def discover_gtsinger_pairs(
         lang_code = GTSINGER_LANG_CODES.get(lang_name, "en")
         for json_path in sorted(lang_dir.rglob("*.json")):
             wav_path = json_path.with_suffix(".wav")
-            if not wav_path.is_file():
-                continue
             rel_parts = json_path.relative_to(lang_dir).parts
-            # Expected: <Singer>/<Technique>/<Song>/<Group>/<utt>.json (or <Singer>/<Song>/<utt>.json)
-            if len(rel_parts) < 2:
-                continue
-            singer_id = rel_parts[0]
-            song_id = rel_parts[2] if len(rel_parts) >= 4 else rel_parts[1]
-            notes, lyrics_text, meta = parse_gtsinger_json(json_path)
-            if len(notes) < min_notes or not lyrics_text:
-                continue
+            if len(rel_parts) >= 2:
+                candidates.append((lang_name, lang_code, json_path, wav_path, rel_parts))
 
-            audio, sr = read_audio_file(wav_path, target_sr=sample_rate)
-            dur = float(len(audio)) / float(max(1, sr))
-            if dur < min_dur_sec:
-                continue
-            eff_end = min(dur, max_dur_sec)
-            seg = audio[: int(round(eff_end * sr))]
-            rms = float(np.sqrt(np.mean(seg * seg)))
-            if rms < min_rms:
-                continue
-            n_in = sum(1 for n in notes if n.start_sec < eff_end)
-            if n_in < min_notes:
-                continue
+    def _inspect_one(
+        cand: tuple[str, str, Path, Path, tuple[str, ...]],
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        lang_name, lang_code, json_path, wav_path, rel_parts = cand
+        if not wav_path.is_file():
+            return None
+        singer_id = rel_parts[0]
+        song_id = rel_parts[2] if len(rel_parts) >= 4 else rel_parts[1]
+        notes, lyrics_text, meta = parse_gtsinger_json(json_path)
+        if len(notes) < min_notes or not lyrics_text:
+            return None
+        try:
+            dur = _probe_wav_duration_sec(wav_path)
+        except Exception:
+            return None
+        if dur < min_dur_sec:
+            return None
+        eff_end = min(dur, max_dur_sec)
+        n_in = sum(1 for n in notes if n.start_sec < eff_end)
+        if n_in < min_notes:
+            return None
+        singer_key = f"{lang_code}_{singer_id}"
+        return (
+            singer_key,
+            song_id,
+            {
+                "lang_name": lang_name,
+                "lang_code": lang_code,
+                "singer_id": singer_id,
+                "song_id": f"{singer_key}__{song_id}",
+                "wav_path": str(wav_path.resolve()),
+                "json_path": str(json_path.resolve()),
+                "end_sec": round(eff_end, 3),
+                "lyrics": lyrics_text,
+                "caption": _gtsinger_singer_caption(lang_name, singer_id, meta),
+            },
+        )
 
-            singer_key = f"{lang_code}_{singer_id}"
-            by_singer.setdefault(singer_key, {}).setdefault(song_id, []).append(
-                {
-                    "lang_name": lang_name,
-                    "lang_code": lang_code,
-                    "singer_id": singer_id,
-                    "song_id": f"{singer_key}__{song_id}",
-                    "wav_path": str(wav_path.resolve()),
-                    "json_path": str(json_path.resolve()),
-                    "end_sec": round(eff_end, 3),
-                    "lyrics": lyrics_text,
-                    "caption": _gtsinger_singer_caption(lang_name, singer_id, meta),
-                }
-            )
+    by_singer: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for res in pool.map(_inspect_one, candidates):
+            if res is not None:
+                singer_key, song_id, rec = res
+                by_singer.setdefault(singer_key, {}).setdefault(song_id, []).append(rec)
 
     train_pairs: list[TrainingPair] = []
     val_pairs: list[TrainingPair] = []

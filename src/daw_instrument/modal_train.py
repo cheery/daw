@@ -519,73 +519,88 @@ def preprocess_stage1(
         )
 
     def _encode_split(pairs: list[Any], split_dir: Path, label: str) -> list[dict[str, Any]]:
+        from concurrent.futures import ThreadPoolExecutor
+
         tensors: list[dict[str, Any]] = []
         t_start = time.perf_counter()
-        for idx, pair in enumerate(pairs):
+
+        def _prep_audio(pair: Any) -> tuple[Any, Path, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
             out_pt = split_dir / f"{pair.pair_id}.pt"
             if out_pt.is_file():
-                tensors.append(torch.load(out_pt, map_location="cpu", weights_only=False))
-                continue
+                return pair, out_pt, None, None, None
+            t_arr, g_arr, r_arr = render_pair_audio(pair, sample_rate=48000)
+            return pair, out_pt, t_arr, g_arr, r_arr
 
-            target_arr, guide_arr, ref_arr = render_pair_audio(pair, sample_rate=48000)
-            dur_sec = len(target_arr) / 48000.0
-            if dur_sec < 1.5:
-                continue
+        # Prefetch audio decoding + guide synth (incl. F0+RMS) in parallel across 8 CPU threads while GPU encodes
+        chunk_size = 32
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for c0 in range(0, len(pairs), chunk_size):
+                chunk = pairs[c0 : c0 + chunk_size]
+                for pair, out_pt, target_arr, guide_arr, ref_arr in pool.map(_prep_audio, chunk):
+                    done_count += 1
+                    if target_arr is None:
+                        tensors.append(torch.load(out_pt, map_location="cpu", weights_only=False))
+                        continue
 
-            target_lat = _vae_encode_stereo(target_arr)
-            guide_lat = _vae_encode_stereo(guide_arr)
-            T = min(target_lat.shape[1], guide_lat.shape[1])
-            target_lat = target_lat[:, :T, :]
-            guide_lat = guide_lat[:, :T, :]
+                    dur_sec = len(target_arr) / 48000.0
+                    if dur_sec < 1.5 or float(np.sqrt(np.mean(target_arr * target_arr))) < 0.004:
+                        continue
 
-            ref_lat = None
-            ref_order = None
-            if ref_arr is not None and len(ref_arr) >= 48000:
-                ref_lat = _vae_encode_stereo(ref_arr)
-                ref_order = torch.zeros(1, device=device, dtype=torch.long)
+                    target_lat = _vae_encode_stereo(target_arr)
+                    guide_lat = _vae_encode_stereo(guide_arr)
+                    T = min(target_lat.shape[1], guide_lat.shape[1])
+                    target_lat = target_lat[:, :T, :]
+                    guide_lat = guide_lat[:, :T, :]
 
-            text_prompt = _format_prompt(pair.instruction, pair.caption, dur_sec)
-            lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
-            with torch.no_grad():
-                text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
-                lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
-                enc_hs, enc_mask = run_encoder(
-                    model,
-                    text_hidden_states=text_hs,
-                    text_attention_mask=text_mask,
-                    lyric_hidden_states=lyr_hs,
-                    lyric_attention_mask=lyr_mask,
-                    device=device,
-                    dtype=dtype,
-                    refer_audio_hidden_states_packed=ref_lat,
-                    refer_audio_order_mask=ref_order,
-                )
-                ctx_lat = build_context_latents(
-                    silence_latent,
-                    T,
-                    device,
-                    dtype,
-                    src_latents=guide_lat,
-                )
+                    ref_lat = None
+                    ref_order = None
+                    if ref_arr is not None and len(ref_arr) >= 48000:
+                        ref_lat = _vae_encode_stereo(ref_arr)
+                        ref_order = torch.zeros(1, device=device, dtype=torch.long)
 
-            item = {
-                "pair_id": pair.pair_id,
-                "instrument_code": pair.instrument_code,
-                "modality": pair.modality,
-                "guide_mode": getattr(pair, "guide_mode", "midi"),
-                "target_latents": target_lat.squeeze(0).to(torch.bfloat16).cpu(),
-                "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
-                "attention_mask": torch.ones(T, dtype=torch.bool),
-                "encoder_hidden_states": enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
-                "encoder_attention_mask": enc_mask.squeeze(0).cpu(),
-            }
-            torch.save(item, out_pt)
-            tensors.append(item)
-            if (idx + 1) % 50 == 0 or idx + 1 == len(pairs):
-                dt = time.perf_counter() - t_start
-                print(f"[preprocess_stage1:{label}] {idx + 1}/{len(pairs)} ({dt:.1f}s)", flush=True)
-            if (idx + 1) % 400 == 0:
-                vol.commit()
+                    text_prompt = _format_prompt(pair.instruction, pair.caption, dur_sec)
+                    lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+                    with torch.no_grad():
+                        text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                        lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                        enc_hs, enc_mask = run_encoder(
+                            model,
+                            text_hidden_states=text_hs,
+                            text_attention_mask=text_mask,
+                            lyric_hidden_states=lyr_hs,
+                            lyric_attention_mask=lyr_mask,
+                            device=device,
+                            dtype=dtype,
+                            refer_audio_hidden_states_packed=ref_lat,
+                            refer_audio_order_mask=ref_order,
+                        )
+                        ctx_lat = build_context_latents(
+                            silence_latent,
+                            T,
+                            device,
+                            dtype,
+                            src_latents=guide_lat,
+                        )
+
+                    item = {
+                        "pair_id": pair.pair_id,
+                        "instrument_code": pair.instrument_code,
+                        "modality": pair.modality,
+                        "guide_mode": getattr(pair, "guide_mode", "midi"),
+                        "target_latents": target_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "attention_mask": torch.ones(T, dtype=torch.bool),
+                        "encoder_hidden_states": enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
+                        "encoder_attention_mask": enc_mask.squeeze(0).cpu(),
+                    }
+                    torch.save(item, out_pt)
+                    tensors.append(item)
+                    if done_count % 50 == 0 or done_count == len(pairs):
+                        dt = time.perf_counter() - t_start
+                        print(f"[preprocess_stage1:{label}] {done_count}/{len(pairs)} ({dt:.1f}s)", flush=True)
+                    if done_count % 400 == 0:
+                        vol.commit()
         return tensors
 
     new_tr_tensors = _encode_split(new_train_pairs, train_dir, "train")
