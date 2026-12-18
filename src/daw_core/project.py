@@ -1303,6 +1303,64 @@ class Project:
         digest, ext = self.store.put_audio(patch, self.data.sample_rate)
         deps_hash, deps_components = compute_region_deps(self.data, track, start_bar, end_bar, self.store)
         existing_exact = next((c for c in track.clips if c.start_bar == start_bar and c.end_bar == end_bar), None)
+        overlapping = [c for c in track.clips if c.overlaps(start_bar, end_bar)]
+        if existing_exact is None and overlapping:
+            # Cross-clip partial overlap: preserve untouched outer audio across the union span and link all overlapped takes!
+            u_start = min(start_bar, min(c.start_bar for c in overlapping))
+            u_end = max(end_bar, max(c.end_bar for c in overlapping))
+            base_u = self.assemble_track_audio(track, u_start, u_end)
+            u_s0, _ = self.beat_grid.bar_range_to_samples(u_start, u_end)
+            edit_s0, edit_s1 = self.beat_grid.bar_range_to_samples(start_bar, end_bar)
+            xf_samples = int(round((crossfade_ms / 1000.0) * self.data.sample_rate))
+            spliced_u = splice_region(
+                base_u,
+                patch,
+                edit_s0 - u_s0,
+                edit_s1 - u_s0,
+                crossfade_samples=xf_samples,
+            )
+            u_digest, u_ext = self.store.put_audio(spliced_u, self.data.sample_rate)
+            u_deps_hash, u_deps_components = compute_region_deps(self.data, track, u_start, u_end, self.store)
+            first_parent_id = overlapping[0].active_take_id
+            u_prov = _attach_parent_input(provenance, first_parent_id, spliced=True)
+            if u_prov is not None:
+                for ov_c in overlapping[1:]:
+                    otk = self.data.takes.get(ov_c.active_take_id)
+                    if not any(i.kind == "take" and i.ref == ov_c.active_take_id for i in u_prov.inputs):
+                        u_prov.inputs.append(
+                            ProvenanceInput(
+                                kind="take",
+                                ref=ov_c.active_take_id,
+                                role="spliced_base",
+                                sha256=otk.artifact_sha256 if otk else None,
+                                range_bars=[ov_c.start_bar, ov_c.end_bar],
+                            )
+                        )
+            take_id = _new_id("take")
+            take = Take(
+                id=take_id,
+                artifact_sha256=u_digest,
+                artifact_ext=u_ext,
+                adapter=adapter,
+                params={
+                    **take_params,
+                    "_spliced_bars": [start_bar, end_bar],
+                    "_crossfade_ms": crossfade_ms,
+                    "_deps_components": u_deps_components,
+                },
+                seed=seed,
+                deps_hash=u_deps_hash,
+                parent_take_id=first_parent_id,
+                created_at=_utc_now(),
+                metrics=compute_metrics(spliced_u, self.data.sample_rate),
+                provenance=u_prov,
+            )
+            self.data.takes[take_id] = take
+            clip = Clip(id=_new_id(f"clip-{track.id}"), start_bar=u_start, end_bar=u_end, active_take_id=take_id)
+            track.clips = [c for c in track.clips if not c.overlaps(u_start, u_end)] + [clip]
+            track.clips.sort(key=lambda c: c.start_bar)
+            return take
+
         parent_id = existing_exact.active_take_id if existing_exact else None
         take_id = _new_id("take")
         take = Take(
@@ -2039,6 +2097,80 @@ class Project:
 
         if pin:
             self.set_pin(target.id, span_start_bar, span_end_bar, lock_audio=True, lock_symbolic=False)
+        self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
+        return take
+
+    def copy_region(
+        self,
+        source_track_id: str,
+        src_start_bar: int,
+        src_end_bar: int,
+        dest_bar: int,
+        *,
+        target_track_id: str | None = None,
+        crossfade_ms: float = 20.0,
+        gain_db: float = 0.0,
+        pin: bool = False,
+    ) -> Take:
+        """Copy rendered audio horizontally (same track) or across tracks to a new bar position with full provenance."""
+        if src_start_bar < 1 or src_end_bar <= src_start_bar:
+            raise ValueError(f"Invalid source bar range: [{src_start_bar}..{src_end_bar})")
+        if dest_bar < 1:
+            raise ValueError(f"dest_bar must be >= 1, got {dest_bar}")
+        source = self.data.get_track(source_track_id)
+        target = self.data.get_track(target_track_id or source_track_id)
+        span_bars = src_end_bar - src_start_bar
+        dest_end_bar = dest_bar + span_bars
+        check_can_mutate_audio(target, dest_bar, dest_end_bar)
+
+        patch = self.assemble_track_audio(source, src_start_bar, src_end_bar).copy()
+        dest_samples = self.beat_grid.bar_range_duration_samples(dest_bar, dest_end_bar)
+        patch = fit_to_samples(patch, dest_samples)
+        if abs(gain_db) > 1e-6:
+            patch = np.clip(patch * float(10.0 ** (gain_db / 20.0)), -1.0, 1.0).astype(np.float32)
+
+        copy_inputs: list[ProvenanceInput] = []
+        for sc in source.clips:
+            if sc.overlaps(src_start_bar, src_end_bar):
+                stk = self.data.takes.get(sc.active_take_id)
+                copy_inputs.append(
+                    ProvenanceInput(
+                        kind="take",
+                        ref=sc.active_take_id,
+                        role="copy_source",
+                        sha256=stk.artifact_sha256 if stk else None,
+                        range_bars=[max(src_start_bar, sc.start_bar), min(src_end_bar, sc.end_bar)],
+                    )
+                )
+
+        copy_meta = {
+            "source_track_id": source.id,
+            "target_track_id": target.id,
+            "src_bars": [src_start_bar, src_end_bar],
+            "dest_bars": [dest_bar, dest_end_bar],
+            "gain_db": float(gain_db),
+            "crossfade_ms": float(crossfade_ms),
+        }
+        copy_prov = Provenance(
+            operation="copy_region",
+            producer="copy_region",
+            inputs=copy_inputs,
+            params=copy_meta,
+            created_at=_utc_now(),
+        )
+        take = self._commit_region_patch(
+            target,
+            dest_bar,
+            dest_end_bar,
+            patch,
+            adapter="copy_region",
+            take_params=copy_meta,
+            seed=None,
+            crossfade_ms=crossfade_ms,
+            provenance=copy_prov,
+        )
+        if pin:
+            self.set_pin(target.id, dest_bar, dest_end_bar, lock_audio=True, lock_symbolic=False)
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return take
 

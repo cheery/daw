@@ -160,7 +160,108 @@ def test_universal_provenance_across_core_cli_mcp_and_web(tmp_path, capsys):
             with urllib.request.urlopen(req, timeout=10) as r:
                 wav_data = r.read()
             assert wav_data[:4] == b"RIFF" and len(wav_data) > 44000
+
+        # 11. Web API: horizontal copy_region (`POST /api/tracks/lead/copy-region`)
+        copy_req = urllib.request.Request(
+            f"{base}/api/tracks/lead/copy-region",
+            data=json.dumps(
+                {
+                    "source_track_id": "lead",
+                    "src_start_bar": 1,
+                    "src_end_bar": 3,
+                    "dest_bar": 5,
+                    "crossfade_ms": 15.0,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(copy_req, timeout=10) as r:
+            copy_resp = json.loads(r.read().decode("utf-8"))
+        assert copy_resp["take"]["provenance"]["operation"] == "copy_region"
+        assert copy_resp["take"]["provenance"]["params"]["src_bars"] == [1, 3]
+        assert copy_resp["take"]["provenance"]["params"]["dest_bars"] == [5, 7]
+        assert any(i["role"] == "copy_source" and i["ref"] == left_tk.id for i in copy_resp["take"]["provenance"]["inputs"])
     finally:
         srv.shutdown()
         srv.server_close()
         th.join(timeout=5)
+
+
+def test_copy_region_horizontal_and_cross_clip_splice_provenance(tmp_path):
+    """Verify horizontal copy_region, MCP copy_region, and partial cross-clip overlap splicing."""
+    proj_dir = tmp_path / "copy_and_splice.daw"
+    proj = Project.init(proj_dir, name="Copy & Splice", bpm=120.0, key="C", registry=default_registry())
+    proj.add_track("lead", "Lead", role="synth", adapter="builtin_synth")
+    proj.add_track("harmony", "Harmony", role="synth", adapter="builtin_synth")
+    proj.edit_symbolic(
+        "lead",
+        1,
+        5,
+        notes=[
+            NoteEvent(id="n1", start_tick=0, duration_ticks=1920, pitch=60, velocity=110),
+            NoteEvent(id="n2", start_tick=1920, duration_ticks=1920, pitch=64, velocity=110),
+            NoteEvent(id="n3", start_tick=3840, duration_ticks=1920, pitch=67, velocity=110),
+            NoteEvent(id="n4", start_tick=5760, duration_ticks=1920, pitch=72, velocity=110),
+        ],
+    )
+
+    # Render [1..5) and split at bar 3 -> two adjacent clips [1..3) and [3..5)
+    orig_tk = proj.render_region("lead", 1, 5, seed=10)
+    c_left, c_right = proj.split_clip("lead", 3)
+    left_id = c_left.active_take_id
+    right_id = c_right.active_take_id
+
+    # 1. Horizontal same-track copy: [1..3) -> bar 5 (landing at [5..7))
+    copied_tk = proj.copy_region("lead", 1, 3, dest_bar=5, crossfade_ms=10.0)
+    assert copied_tk.provenance is not None
+    assert copied_tk.provenance.operation == "copy_region"
+    lead_tr = proj.data.get_track("lead")
+    src_audio = proj.assemble_track_audio(lead_tr, 1, 3)
+    dst_audio = proj.assemble_track_audio(lead_tr, 5, 7)
+    assert np.allclose(src_audio, dst_audio, atol=1e-4)
+    lin = proj.trace_lineage(copied_tk.id)
+    assert any(a["take_id"] == left_id for a in lin["ancestors"])
+    left_node = next(a for a in lin["ancestors"] if a["take_id"] == left_id)
+    assert any(g["take_id"] == orig_tk.id for g in left_node["ancestors"])
+
+    # 2. Cross-clip partial overlap render: render [2..4) spanning the seam between [1..3) and [3..5)
+    bar1_before = proj.assemble_track_audio(lead_tr, 1, 2).copy()
+    bar4_before = proj.assemble_track_audio(lead_tr, 4, 5).copy()
+    seam_tk = proj.render_region("lead", 2, 4, seed=99)
+    assert seam_tk.provenance is not None
+    spliced_refs = {i.ref for i in seam_tk.provenance.inputs if i.role == "spliced_base"}
+    assert left_id in spliced_refs
+    assert right_id in spliced_refs
+    # Outer untouched bars [1..2) and [4..5) must stay intact (allowing crossfade at edges)
+    bar1_after = proj.assemble_track_audio(lead_tr, 1, 2)
+    bar4_after = proj.assemble_track_audio(lead_tr, 4, 5)
+    assert np.allclose(bar1_before[: len(bar1_before) // 2], bar1_after[: len(bar1_after) // 2], atol=1e-4)
+    assert np.allclose(bar4_before[len(bar4_before) // 2 :], bar4_after[len(bar4_after) // 2 :], atol=1e-4)
+
+    # 3. MCP copy_region tool: cross-track horizontal copy lead [5..7) -> harmony @ bar 9
+    proj.save()
+    mcp = DawMCPServer(proj)
+    res = mcp.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "copy_region",
+                "arguments": {
+                    "source_track_id": "lead",
+                    "src_start_bar": 5,
+                    "src_end_bar": 7,
+                    "dest_bar": 9,
+                    "target_track_id": "harmony",
+                },
+            },
+        }
+    )
+    assert res["result"]["isError"] is False
+    mcp_tk = json.loads(res["result"]["content"][0]["text"])
+    assert mcp_tk["provenance"]["operation"] == "copy_region"
+    assert mcp_tk["provenance"]["params"]["target_track_id"] == "harmony"
+    assert mcp_tk["provenance"]["params"]["dest_bars"] == [9, 11]
+    assert any(i["role"] == "copy_source" and i["ref"] == copied_tk.id for i in mcp_tk["provenance"]["inputs"])

@@ -393,6 +393,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "copy_region",
+        "description": "Copy rendered audio horizontally on the same track or across tracks to a new bar position, with crossfade and full provenance lineage.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["source_track_id", "src_start_bar", "src_end_bar", "dest_bar"],
+            "properties": {
+                "source_track_id": {"type": "string"},
+                "src_start_bar": {"type": "integer", "minimum": 1},
+                "src_end_bar": {"type": "integer", "minimum": 2},
+                "dest_bar": {"type": "integer", "minimum": 1},
+                "target_track_id": {"type": "string"},
+                "crossfade_ms": {"type": "number", "minimum": 0, "default": 20.0},
+                "gain_db": {"type": "number", "default": 0.0},
+                "pin": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "get_provenance",
         "description": "Inspect full origin/lineage provenance (producer, model, LoRA, inputs, parameters, ancestors) for a take, clip, track, or the entire project.",
         "inputSchema": {
@@ -739,6 +757,19 @@ class DawMCPServer:
         if name == "checkout_revision":
             res = p.checkout_revision(int(args["revision"]))
             return {**res, "status": p.status()}
+        if name == "copy_region":
+            take = p.copy_region(
+                str(args["source_track_id"]),
+                int(args["src_start_bar"]),
+                int(args["src_end_bar"]),
+                int(args["dest_bar"]),
+                target_track_id=args.get("target_track_id"),
+                crossfade_ms=float(args.get("crossfade_ms", 20.0)),
+                gain_db=float(args.get("gain_db", 0.0)),
+                pin=bool(args.get("pin", False)),
+            )
+            p.save()
+            return take.to_dict()
         if name == "get_provenance":
             return p.get_provenance(
                 take_id=args.get("take_id"),

@@ -418,6 +418,22 @@ class DawWebApp:
             self._save_project(p)
             return {"take": take.to_dict(), "project": self.get_project_payload()}
 
+    def copy_region(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            p = self._sync_from_disk()
+            take = p.copy_region(
+                str(body.get("source_track_id") or track_id),
+                int(body["src_start_bar"]),
+                int(body["src_end_bar"]),
+                int(body["dest_bar"]),
+                target_track_id=track_id,
+                crossfade_ms=float(body.get("crossfade_ms", 20.0)),
+                gain_db=float(body.get("gain_db", 0.0)),
+                pin=bool(body.get("pin", False)),
+            )
+            self._save_project(p)
+            return {"take": take.to_dict(), "project": self.get_project_payload()}
+
     def generate_ai_layer(self, track_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Run ACE-Step 1.5 (repaint in-place, or cover/lego onto a new take track)."""
         with self._lock:
@@ -919,6 +935,9 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                         return
                     if action == "comp":
                         self._send_json(app.comp_region(track_id, body))
+                        return
+                    if action == "copy-region":
+                        self._send_json(app.copy_region(track_id, body))
                         return
                     if action == "ai-layer":
                         self._send_json(app.generate_ai_layer(track_id, body))

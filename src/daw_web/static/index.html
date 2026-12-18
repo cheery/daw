@@ -114,8 +114,14 @@
               <button id="btn-comp-copy" class="btn btn-primary" title="Copy selected range from active track into Comp Target">✂ Copy Selected Track → Target</button>
               <button id="btn-split-clip" class="btn" title="Split active track clip at selection start bar">✂ Split Clip at Start Bar</button>
             </div>
+            <div class="form-row">
+              <button id="btn-audio-copy" class="btn" title="Copy rendered audio in selected bar range on active track (Ctrl+C)">📋 Copy Audio Sel</button>
+              <button id="btn-audio-paste" class="btn" title="Paste copied audio at selection start bar on active track (Ctrl+V)">📥 Paste Audio @ Sel</button>
+              <button id="btn-audio-dup" class="btn" title="Duplicate selected bar range right after it on the active track (Ctrl+D)">⧉ Dup Audio → Next</button>
+              <span id="audio-clip-status" class="muted small"></span>
+            </div>
             <p class="muted small comp-hint">
-              Tip: Select any bar or beat range (change <b>Snap</b> to Beat / ½ Beat for tight cuts like <i>"Splät!"</i>), press <b>S</b> to solo a take, then click <b>✂ → Comp</b> on that track row. <b>Ctrl+Z</b> undoes any cut.
+              Tip: Select any bar or beat range (change <b>Snap</b> to Beat / ½ Beat for tight cuts like <i>"Splät!"</i>), press <b>S</b> to solo a take, then click <b>✂ → Comp</b> on that track row. Use <b>📋 Copy / 📥 Paste / ⧉ Dup</b> (or <b>Ctrl+C / V / D</b> outside Piano Roll) to copy rendered audio horizontally or to another track. <b>Ctrl+Z</b> undoes any cut.
             </p>
           </div>
 

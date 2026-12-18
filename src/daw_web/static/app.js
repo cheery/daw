@@ -35,6 +35,7 @@
     prRowH: 18,     // vertical semitone row height in CSS px (10..30)
     prClipboard: null, // { spanBars, notes: [{ relTick, duration_ticks, pitch, velocity }] }
     prDrag: null,   // { mode: 'move' | 'resize', note, origStartTick, origDurTicks, origPitch, startX, startY }
+    audioClipboard: null, // { trackId, trackName, startBar, endBar }
     // WebAudio playback engine
     audioCtx: null,
     buffers: new Map(), // trackId -> { key, buffer }
@@ -1815,6 +1816,122 @@
     await refreshProject(true);
   });
 
+  function updateAudioClipboardStatus() {
+    const el = document.getElementById("audio-clip-status");
+    if (!el) return;
+    if (!state.audioClipboard) {
+      el.textContent = "";
+      return;
+    }
+    const c = state.audioClipboard;
+    el.textContent = `Clipboard: ${c.trackName} [${c.startBar}..${c.endBar})`;
+  }
+
+  function audioCopySelection() {
+    if (!state.selectedTrackId) {
+      showToast("Select a source track first", true);
+      return;
+    }
+    const sb = state.selStart;
+    const eb = state.selEndBeat > 1.0 ? state.selEnd + 1 : state.selEnd;
+    if (eb <= sb) {
+      showToast("Select at least 1 bar to copy audio", true);
+      return;
+    }
+    const tr = state.project && state.project.tracks.find((t) => t.id === state.selectedTrackId);
+    state.audioClipboard = {
+      trackId: state.selectedTrackId,
+      trackName: tr ? tr.name : state.selectedTrackId,
+      startBar: sb,
+      endBar: eb,
+    };
+    updateAudioClipboardStatus();
+    showToast(`Copied audio: ${state.audioClipboard.trackName} [${sb}..${eb}) (${eb - sb} bars)`);
+  }
+
+  async function audioPasteAtBar(destBar) {
+    if (!state.audioClipboard) {
+      showToast("Audio clipboard is empty — copy a region first (📋 Copy Audio Sel / Ctrl+C)", true);
+      return;
+    }
+    if (!state.selectedTrackId) {
+      showToast("Select a target track first", true);
+      return;
+    }
+    const c = state.audioClipboard;
+    const span = c.endBar - c.startBar;
+    const xfade = parseFloat(elCompXfade ? elCompXfade.value : "20") || 20.0;
+    const gainDb = parseFloat(elCompGain ? elCompGain.value : "0") || 0.0;
+    const pin = !!(elCompPin && elCompPin.checked);
+    await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/copy-region`, {
+      method: "POST",
+      body: JSON.stringify({
+        source_track_id: c.trackId,
+        src_start_bar: c.startBar,
+        src_end_bar: c.endBar,
+        dest_bar: destBar,
+        crossfade_ms: xfade,
+        gain_db: gainDb,
+        pin,
+      }),
+    });
+    const destEnd = destBar + span;
+    state.selStart = destBar;
+    state.selStartBeat = 1.0;
+    state.selEnd = destEnd;
+    state.selEndBeat = 1.0;
+    syncSelectionInputs();
+    showToast(`Pasted ${c.trackName} [${c.startBar}..${c.endBar}) → ${state.selectedTrackId} [${destBar}..${destEnd})`);
+    await refreshProject(true);
+    if (state.isPlaying) startPlayback(state.playheadSec);
+  }
+
+  async function audioDuplicateNext() {
+    if (!state.selectedTrackId) {
+      showToast("Select a track first", true);
+      return;
+    }
+    const sb = state.selStart;
+    const eb = state.selEndBeat > 1.0 ? state.selEnd + 1 : state.selEnd;
+    if (eb <= sb) {
+      showToast("Select at least 1 bar to duplicate audio", true);
+      return;
+    }
+    const span = eb - sb;
+    const destBar = eb;
+    const destEnd = destBar + span;
+    const xfade = parseFloat(elCompXfade ? elCompXfade.value : "20") || 20.0;
+    const gainDb = parseFloat(elCompGain ? elCompGain.value : "0") || 0.0;
+    const pin = !!(elCompPin && elCompPin.checked);
+    await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/copy-region`, {
+      method: "POST",
+      body: JSON.stringify({
+        source_track_id: state.selectedTrackId,
+        src_start_bar: sb,
+        src_end_bar: eb,
+        dest_bar: destBar,
+        crossfade_ms: xfade,
+        gain_db: gainDb,
+        pin,
+      }),
+    });
+    state.selStart = destBar;
+    state.selStartBeat = 1.0;
+    state.selEnd = destEnd;
+    state.selEndBeat = 1.0;
+    syncSelectionInputs();
+    showToast(`Duplicated audio [${sb}..${eb}) → [${destBar}..${destEnd}) on "${state.selectedTrackId}"`);
+    await refreshProject(true);
+    if (state.isPlaying) startPlayback(state.playheadSec);
+  }
+
+  const btnAudioCopy = document.getElementById("btn-audio-copy");
+  const btnAudioPaste = document.getElementById("btn-audio-paste");
+  const btnAudioDup = document.getElementById("btn-audio-dup");
+  if (btnAudioCopy) btnAudioCopy.addEventListener("click", () => audioCopySelection());
+  if (btnAudioPaste) btnAudioPaste.addEventListener("click", () => audioPasteAtBar(state.selStart));
+  if (btnAudioDup) btnAudioDup.addEventListener("click", () => audioDuplicateNext());
+
   function updateAiModeVisibility() {
     const mode = elAiMode.value;
     elAiStrengthWrap.classList.toggle("hidden", mode !== "cover");
@@ -2017,18 +2134,27 @@
       if (prTab && prTab.classList.contains("active")) {
         ev.preventDefault();
         prCopySelectedNotes();
+      } else if (!window.getSelection || !window.getSelection().toString()) {
+        ev.preventDefault();
+        audioCopySelection();
       }
     } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "v") {
       const prTab = document.getElementById("tab-piano-roll");
       if (prTab && prTab.classList.contains("active")) {
         ev.preventDefault();
         prPasteAtBar(state.selStart);
+      } else if (state.audioClipboard) {
+        ev.preventDefault();
+        await audioPasteAtBar(state.selStart);
       }
     } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "d") {
       const prTab = document.getElementById("tab-piano-roll");
       if (prTab && prTab.classList.contains("active")) {
         ev.preventDefault();
         prDuplicateSelection();
+      } else {
+        ev.preventDefault();
+        await audioDuplicateNext();
       }
     } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z" && !ev.shiftKey) {
       ev.preventDefault();
