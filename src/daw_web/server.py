@@ -230,6 +230,50 @@ class DawWebApp:
                 "abc": load_abc_score(track, p.store) or "",
             }
 
+    def render_guide_preview_wav(self, track_id: str, body: dict[str, Any]) -> bytes:
+        """Synthesize the exact Super-Instrument control guide melody (optionally over the mix) in <50ms on CPU."""
+        from daw_core.audio import bounce_tracks
+        from daw_instrument.guide_synth import notes_from_daw_events, render_notes_to_guide
+
+        with self._lock:
+            p = self._sync_from_disk()
+            track = p.data.get_track(track_id)
+            sb = int(body.get("start_bar", 1))
+            eb = int(body.get("end_bar") or p.total_bars())
+            if eb <= sb:
+                eb = sb + 1
+            s0_tick, s1_tick = p.beat_grid.bar_range_to_ticks(sb, eb)
+            n_samples = p.beat_grid.bar_range_duration_samples(sb, eb)
+            dur_sec = float(n_samples) / float(max(1, p.data.sample_rate))
+
+            if isinstance(body.get("notes"), list):
+                raw_notes = [NoteEvent.from_dict(n) for n in body["notes"]]
+            else:
+                lane = load_symbolic_lane(track, p.store)
+                raw_notes = [n for n in lane.notes if (n.start_tick + n.duration_ticks) > s0_tick and n.start_tick < s1_tick]
+
+            g_notes = notes_from_daw_events(raw_notes, p.beat_grid, offset_tick=s0_tick)
+            guide = render_notes_to_guide(g_notes, dur_sec, sample_rate=p.data.sample_rate)
+            if len(guide) < n_samples:
+                guide = np.pad(guide, ((0, n_samples - len(guide)), (0, 0)))
+            else:
+                guide = guide[:n_samples]
+
+            if bool(body.get("with_mix", False)):
+                backing_tracks = [
+                    (p.assemble_track_audio(t, sb, eb), t.mix)
+                    for t in p.data.tracks
+                    if t.id != track.id and not t.mix.mute
+                ]
+                if backing_tracks:
+                    backing = bounce_tracks(backing_tracks, n_samples)
+                    audio = np.clip(0.65 * backing + 1.15 * guide, -0.98, 0.98).astype(np.float32)
+                else:
+                    audio = guide
+            else:
+                audio = guide
+            return _encode_wav_pcm16_bytes(audio, p.data.sample_rate)
+
     def add_track(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             p = self._sync_from_disk()
@@ -859,6 +903,10 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
                         return
                     if action == "symbolic":
                         self._send_json(app.update_symbolic(track_id, body))
+                        return
+                    if action == "guide-preview":
+                        wav_bytes = app.render_guide_preview_wav(track_id, body)
+                        self._send_bytes(wav_bytes, "audio/wav")
                         return
                     if action == "abc":
                         self._send_json(app.update_abc(track_id, body))

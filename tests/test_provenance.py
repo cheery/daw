@@ -148,6 +148,18 @@ def test_universal_provenance_across_core_cli_mcp_and_web(tmp_path, capsys):
             web_prov = json.loads(r.read().decode("utf-8"))
         assert web_prov["kind"] == "take"
         assert web_prov["lineage"]["take_id"] == comp_tk.id
+
+        # 10. Instant CPU guide-melody preview (solo and over backing mix) before GPU render
+        for with_mix in (False, True):
+            req = urllib.request.Request(
+                f"{base}/api/tracks/lead/guide-preview",
+                data=json.dumps({"start_bar": 1, "end_bar": 3, "with_mix": with_mix}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                wav_data = r.read()
+            assert wav_data[:4] == b"RIFF" and len(wav_data) > 44000
     finally:
         srv.shutdown()
         srv.server_close()

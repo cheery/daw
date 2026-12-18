@@ -1293,6 +1293,69 @@
     await refreshProject(false);
   });
 
+  // Instant CPU preview of Piano Roll control guide melody (solo or over backing mix) before GPU render
+  let guidePreviewAudio = null;
+  let guidePreviewUrl = null;
+  function stopGuidePreview() {
+    if (guidePreviewAudio) {
+      guidePreviewAudio.pause();
+      guidePreviewAudio = null;
+    }
+    if (guidePreviewUrl) {
+      URL.revokeObjectURL(guidePreviewUrl);
+      guidePreviewUrl = null;
+    }
+    const b1 = document.getElementById("btn-preview-guide");
+    const b2 = document.getElementById("btn-preview-guide-mix");
+    if (b1) b1.textContent = "▶ Preview Guide";
+    if (b2) b2.textContent = "▶ Guide + Mix";
+  }
+
+  async function playGuidePreview(withMix) {
+    if (guidePreviewAudio) {
+      stopGuidePreview();
+      return;
+    }
+    if (!state.selectedTrackId || !state.project) return;
+    const ppq = state.project.ppq || 960;
+    const t0 = (state.selStart - 1) * ppq * 4;
+    const t1 = (state.selEnd - 1) * ppq * 4;
+    const regionNotes = (state.symbolic.notes || []).filter((n) => (n.start_tick + n.duration_ticks) > t0 && n.start_tick < t1);
+    if (!regionNotes.length) {
+      showToast("No notes in selected bar range to preview", true);
+      return;
+    }
+    const btn = document.getElementById(withMix ? "btn-preview-guide-mix" : "btn-preview-guide");
+    if (btn) btn.textContent = "⏹ Stop Preview";
+    try {
+      const resp = await fetch(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/guide-preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          start_bar: state.selStart,
+          end_bar: state.selEnd,
+          notes: regionNotes,
+          with_mix: withMix,
+        }),
+      });
+      if (!resp.ok) throw new Error(`Preview failed (${resp.status})`);
+      const blob = await resp.blob();
+      guidePreviewUrl = URL.createObjectURL(blob);
+      guidePreviewAudio = new Audio(guidePreviewUrl);
+      guidePreviewAudio.addEventListener("ended", stopGuidePreview);
+      await guidePreviewAudio.play();
+      showToast(`Previewing ${regionNotes.length} guide notes [${state.selStart}..${state.selEnd})${withMix ? " + mix" : ""}`);
+    } catch (err) {
+      stopGuidePreview();
+      showToast(String(err), true);
+    }
+  }
+
+  const btnPrevGuide = document.getElementById("btn-preview-guide");
+  if (btnPrevGuide) btnPrevGuide.addEventListener("click", () => playGuidePreview(false));
+  const btnPrevGuideMix = document.getElementById("btn-preview-guide-mix");
+  if (btnPrevGuideMix) btnPrevGuideMix.addEventListener("click", () => playGuidePreview(true));
+
   if (elSiPreset) {
     elSiPreset.addEventListener("change", () => {
       if (elSiCaption) elSiCaption.value = elSiPreset.value;
