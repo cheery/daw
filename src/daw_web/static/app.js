@@ -33,6 +33,7 @@
     prMaxPitch: 84, // C6
     prZoomX: 2.5,   // horizontal zoom multiplier (1..10)
     prRowH: 18,     // vertical semitone row height in CSS px (10..30)
+    prClipboard: null, // { spanBars, notes: [{ relTick, duration_ticks, pitch, velocity }] }
     prDrag: null,   // { mode: 'move' | 'resize', note, origStartTick, origDurTicks, origPitch, startX, startY }
     // WebAudio playback engine
     audioCtx: null,
@@ -1321,15 +1322,31 @@
         drawPianoRoll();
         return;
       }
+      // Alt+Drag (or Ctrl+Drag) clones the clicked note so you can drag copies anywhere!
+      let targetNote = hit.note;
+      let dragMode = hit.edge ? "resize" : "move";
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+        targetNote = {
+          id: `pr-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+          start_tick: hit.note.start_tick,
+          duration_ticks: hit.note.duration_ticks,
+          pitch: hit.note.pitch,
+          velocity: hit.note.velocity || 96,
+        };
+        state.symbolic.notes.push(targetNote);
+        dragMode = "move";
+        previewPitch(targetNote.pitch);
+      }
       state.prDrag = {
-        mode: hit.edge ? "resize" : "move",
-        note: hit.note,
-        origStartTick: hit.note.start_tick,
-        origDurTicks: hit.note.duration_ticks,
-        origPitch: hit.note.pitch,
+        mode: dragMode,
+        note: targetNote,
+        origStartTick: targetNote.start_tick,
+        origDurTicks: targetNote.duration_ticks,
+        origPitch: targetNote.pitch,
         startTickAtDown: coords.snappedTick,
-        lastPreviewPitch: hit.note.pitch,
+        lastPreviewPitch: targetNote.pitch,
       };
+      drawPianoRoll();
       return;
     }
 
@@ -1470,6 +1487,76 @@
   if (btnPrevGuide) btnPrevGuide.addEventListener("click", () => playGuidePreview(false));
   const btnPrevGuideMix = document.getElementById("btn-preview-guide-mix");
   if (btnPrevGuideMix) btnPrevGuideMix.addEventListener("click", () => playGuidePreview(true));
+
+  // Piano Roll Note Copy / Paste / Duplicate (supports cross-track pasting & Alt+Drag cloning)
+  function prCopySelectedNotes() {
+    if (!state.project || !state.selectedTrackId) return false;
+    const ppq = state.project.ppq || 960;
+    const ticksPerBar = ppq * 4;
+    const t0 = (state.selStart - 1) * ticksPerBar;
+    const t1 = (state.selEnd - 1) * ticksPerBar;
+    const sel = (state.symbolic.notes || []).filter((n) => n.start_tick >= t0 && n.start_tick < t1);
+    if (!sel.length) {
+      showToast(`No notes in selected bars [${state.selStart}..${state.selEnd}) to copy`, true);
+      return false;
+    }
+    state.prClipboard = {
+      spanBars: Math.max(1, state.selEnd - state.selStart),
+      notes: sel.map((n) => ({
+        relTick: n.start_tick - t0,
+        duration_ticks: n.duration_ticks,
+        pitch: n.pitch,
+        velocity: n.velocity || 96,
+      })),
+    };
+    showToast(`Copied ${sel.length} notes from bars [${state.selStart}..${state.selEnd})`);
+    return true;
+  }
+
+  function prPasteAtBar(destStartBar) {
+    if (!state.project || !state.selectedTrackId) return false;
+    if (!state.prClipboard || !state.prClipboard.notes.length) {
+      showToast("Piano Roll clipboard is empty — select bars and click Copy Sel (Ctrl+C) first", true);
+      return false;
+    }
+    const ppq = state.project.ppq || 960;
+    const ticksPerBar = ppq * 4;
+    const destT0 = (destStartBar - 1) * ticksPerBar;
+    if (!state.symbolic.notes) state.symbolic.notes = [];
+    for (const c of state.prClipboard.notes) {
+      state.symbolic.notes.push({
+        id: `pr-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
+        start_tick: destT0 + c.relTick,
+        duration_ticks: c.duration_ticks,
+        pitch: c.pitch,
+        velocity: c.velocity,
+      });
+    }
+    drawPianoRoll();
+    showToast(`Pasted ${state.prClipboard.notes.length} notes at bar ${destStartBar} (remember Save Notes!)`);
+    return true;
+  }
+
+  function prDuplicateSelection() {
+    if (!prCopySelectedNotes()) return;
+    const span = state.prClipboard.spanBars;
+    const destBar = state.selEnd;
+    prPasteAtBar(destBar);
+    // Advance selection to the newly duplicated region so repeated Ctrl+D chains cleanly
+    state.selStart = destBar;
+    state.selEnd = destBar + span;
+    syncSelectionInputs();
+    drawRuler();
+    drawAllTrackCanvases();
+    drawPianoRoll();
+  }
+
+  const btnPRCopy = document.getElementById("btn-pr-copy");
+  if (btnPRCopy) btnPRCopy.addEventListener("click", prCopySelectedNotes);
+  const btnPRPaste = document.getElementById("btn-pr-paste");
+  if (btnPRPaste) btnPRPaste.addEventListener("click", () => prPasteAtBar(state.selStart));
+  const btnPRDup = document.getElementById("btn-pr-dup");
+  if (btnPRDup) btnPRDup.addEventListener("click", prDuplicateSelection);
 
   // Piano Roll Zoom (Horizontal, Vertical, Fit Selection, Expand Drawer, Ctrl/Alt+Wheel)
   const elPRZoomX = document.getElementById("pr-zoom-x");
@@ -1925,6 +2012,24 @@
       ev.preventDefault();
       if (state.isPlaying) pausePlayback();
       else startPlayback(state.playheadSec);
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "c") {
+      const prTab = document.getElementById("tab-piano-roll");
+      if (prTab && prTab.classList.contains("active")) {
+        ev.preventDefault();
+        prCopySelectedNotes();
+      }
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "v") {
+      const prTab = document.getElementById("tab-piano-roll");
+      if (prTab && prTab.classList.contains("active")) {
+        ev.preventDefault();
+        prPasteAtBar(state.selStart);
+      }
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "d") {
+      const prTab = document.getElementById("tab-piano-roll");
+      if (prTab && prTab.classList.contains("active")) {
+        ev.preventDefault();
+        prDuplicateSelection();
+      }
     } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z" && !ev.shiftKey) {
       ev.preventDefault();
       if (state.project && state.project.can_undo) {
