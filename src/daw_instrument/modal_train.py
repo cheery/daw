@@ -614,11 +614,17 @@ def preprocess_stage2(
     val_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Discover & pair Slakh2100 stems (band/electronic instruments + rich polyphonic chords)
+    t_disc0 = time.perf_counter()
     slakh_dir = Path(VOL_MOUNT) / "slakh2100"
+    print(f"[preprocess_stage2] Scanning Slakh2100 stems in {slakh_dir}...", flush=True)
     stems = discover_slakh_stems(slakh_dir) if slakh_dir.is_dir() else []
     if not stems:
         raise RuntimeError(f"No Slakh2100 stems found in {slakh_dir}. Run --stage setup_stage2 first.")
-    print(f"[preprocess_stage2] Discovered {len(stems)} Slakh2100 melodic stems.", flush=True)
+    print(
+        f"[preprocess_stage2] Discovered {len(stems)} Slakh2100 melodic stems in {time.perf_counter()-t_disc0:.1f}s. "
+        "Selecting balanced polyphonic windows...",
+        flush=True,
+    )
 
     slakh_tr, slakh_va = build_slakh_balanced_pairs(
         stems,
@@ -704,7 +710,7 @@ def preprocess_stage2(
 
         chunk_size = 32
         done_count = 0
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             for c0 in range(0, len(pairs), chunk_size):
                 chunk = pairs[c0 : c0 + chunk_size]
                 for pair, out_pt, target_arr, guide_arr, ref_arr in pool.map(_prep_audio, chunk):
@@ -976,7 +982,7 @@ def preprocess_stage1(
         # Prefetch audio decoding + guide synth (incl. F0+RMS) in parallel across 8 CPU threads while GPU encodes
         chunk_size = 32
         done_count = 0
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             for c0 in range(0, len(pairs), chunk_size):
                 chunk = pairs[c0 : c0 + chunk_size]
                 for pair, out_pt, target_arr, guide_arr, ref_arr in pool.map(_prep_audio, chunk):

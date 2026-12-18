@@ -250,11 +250,21 @@ def _active_windows_for_stem(
     min_rms: float = 0.008,
     min_notes: int = 4,
     sample_rate: int | None = None,
+    midi_only_scan: bool = False,
+    min_note_coverage: float = 0.30,
 ) -> list[tuple[float, float]]:
     """Return `[start_sec, end_sec)` windows that have audible audio and enough note activity."""
-    audio, sr = read_audio_file(stem.audio_path, target_sr=sample_rate)
     notes = load_notes_any(stem.notes_path)
-    dur = float(len(audio)) / float(max(1, sr))
+    if not notes:
+        return []
+    if midi_only_scan:
+        dur = float(stem.duration_sec)
+        audio = None
+        sr = 0
+    else:
+        audio, sr = read_audio_file(stem.audio_path, target_sr=sample_rate)
+        dur = float(len(audio)) / float(max(1, sr))
+
     if dur < window_sec:
         eff_win = max(4.0, dur)
         starts = [0.0]
@@ -271,17 +281,36 @@ def _active_windows_for_stem(
     good: list[tuple[float, float]] = []
     for s0 in starts:
         s1 = min(dur, s0 + eff_win)
-        i0 = int(round(s0 * sr))
-        i1 = int(round(s1 * sr))
-        seg = audio[i0:i1]
-        if len(seg) < sr * 2:
+        win_len = s1 - s0
+        if win_len < 2.0:
             continue
-        rms = float(np.sqrt(np.mean(seg * seg)))
-        if rms < min_rms:
+        in_win = [n for n in notes if n.end_sec > s0 and n.start_sec < s1]
+        if len(in_win) < min_notes:
             continue
-        n_in = sum(1 for n in notes if n.end_sec > s0 and n.start_sec < s1)
-        if n_in < min_notes:
-            continue
+        if midi_only_scan:
+            # Verify notes span a healthy portion of the window (fast interval union coverage)
+            intervals = sorted((max(s0, n.start_sec), min(s1, n.end_sec)) for n in in_win)
+            covered = 0.0
+            cur_a, cur_b = intervals[0]
+            for a, b in intervals[1:]:
+                if a <= cur_b:
+                    cur_b = max(cur_b, b)
+                else:
+                    covered += cur_b - cur_a
+                    cur_a, cur_b = a, b
+            covered += cur_b - cur_a
+            if (covered / win_len) < min_note_coverage:
+                continue
+        else:
+            assert audio is not None
+            i0 = int(round(s0 * sr))
+            i1 = int(round(s1 * sr))
+            seg = audio[i0:i1]
+            if len(seg) < sr * 2:
+                continue
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms < min_rms:
+                continue
         good.append((round(s0, 3), round(s1, 3)))
     return good
 
@@ -297,6 +326,7 @@ def build_disjoint_pairs(
     seed: int = 42,
     min_rms: float = 0.008,
     min_notes: int = 4,
+    midi_only_scan: bool = False,
 ) -> tuple[list[TrainingPair], list[TrainingPair]]:
     """Build strictly disjoint `(Input 1: timbre ref, Input 2: guide notes) -> solo stem` train/val pairs."""
     from concurrent.futures import ThreadPoolExecutor
@@ -315,6 +345,7 @@ def build_disjoint_pairs(
                 hop_sec=hop_sec,
                 min_rms=min_rms,
                 min_notes=min_notes,
+                midi_only_scan=midi_only_scan,
             )
         except Exception:
             wins = []
@@ -451,20 +482,29 @@ def _gtsinger_singer_caption(lang_name: str, singer_id: str, meta: dict[str, str
 
 
 def _probe_wav_duration_sec(wav_path: Path) -> float:
-    """Fast WAV duration probe using header metadata only (avoids full decode/resample over FUSE)."""
-    try:
-        import soundfile as sf
+    """Fast thread-safe header-only duration probe for FLAC (42-byte STREAMINFO) and WAV (zero full-file decode)."""
+    import struct
 
-        info = sf.info(str(wav_path))
-        if info.samplerate > 0:
-            return float(info.frames) / float(info.samplerate)
-    except Exception:
-        pass
-    import wave
+    suf = wav_path.suffix.lower()
+    if suf == ".flac":
+        with wav_path.open("rb") as fh:
+            hdr = fh.read(42)
+        if len(hdr) >= 26 and hdr[:4] == b"fLaC" and (hdr[4] & 0x7F) == 0:
+            val = struct.unpack(">Q", hdr[18:26])[0]
+            sr = (val >> 44) & 0xFFFFF
+            total_samples = val & 0xFFFFFFFFF
+            if sr > 0:
+                return float(total_samples) / float(sr)
+    if suf == ".wav":
+        import wave
 
-    with wave.open(str(wav_path), "rb") as wf:
-        sr = wf.getframerate()
-        return float(wf.getnframes()) / float(max(1, sr))
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            return float(wf.getnframes()) / float(max(1, sr))
+    import soundfile as sf  # type: ignore
+
+    info = sf.info(str(wav_path))
+    return float(info.frames) / float(max(1, info.samplerate))
 
 
 def discover_gtsinger_pairs(
@@ -914,11 +954,13 @@ def discover_slakh_stems(
     from concurrent.futures import ThreadPoolExecutor
 
     root = Path(slakh_root)
-    meta_files = [
-        p
-        for p in sorted(root.rglob("metadata.yaml"))
-        if "omitted" not in {part.lower() for part in p.parts}
-    ]
+    # Fast targeted glob avoids traversing stems/ and MIDI/ subdirectories over FUSE
+    meta_files = sorted(
+        set(root.glob("*/*/metadata.yaml")) | set(root.glob("*/metadata.yaml"))
+    )
+    if not meta_files:
+        meta_files = sorted(root.rglob("metadata.yaml"))
+    meta_files = [p for p in meta_files if "omitted" not in {part.lower() for part in p.parts}]
 
     def _inspect_track(meta_path: Path) -> list[StemEntry]:
         track_dir = meta_path.parent
@@ -978,7 +1020,7 @@ def discover_slakh_stems(
         return found
 
     entries: list[StemEntry] = []
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         for track_entries in pool.map(_inspect_track, meta_files):
             entries.extend(track_entries)
     return entries
@@ -995,6 +1037,7 @@ def build_slakh_balanced_pairs(
     min_rms: float = 0.008,
     min_notes: int = 4,
     poly_prefer_ratio: float = 0.55,
+    midi_only_scan: bool = True,
     seed: int = 42,
 ) -> tuple[list[TrainingPair], list[TrainingPair]]:
     """Build strictly disjoint, piece-diverse, polyphony-aware Slakh2100 train/val pairs capped per instrument class."""
@@ -1008,6 +1051,7 @@ def build_slakh_balanced_pairs(
         seed=seed,
         min_rms=min_rms,
         min_notes=min_notes,
+        midi_only_scan=midi_only_scan,
     )
 
     # Annotate polyphony stats for each candidate window (cached per notes_path)
