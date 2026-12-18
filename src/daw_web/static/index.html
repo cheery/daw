@@ -219,7 +219,7 @@
           <button id="btn-preview-guide-mix" class="btn" title="Esikuuntele ohjausmelodia muiden raitojen päällä ennen renderöintiä">▶ Guide + Mix</button>
           <button id="btn-render-super" class="btn btn-primary" title="Save Piano Roll notes & render via Super-Instrument LoRA on local Arc XPU">🎻 Render Super-Inst</button>
         </div>
-        <div class="panel-toolbar" style="padding-top:4px;gap:6px;">
+        <div class="panel-toolbar" style="padding-top:4px;gap:6px;flex-wrap:wrap;">
           <label style="white-space:nowrap;">Lyrics
             <select id="si-lang" class="select-mini" title="Vocal language">
               <option value="fi" selected>fi</option>
@@ -230,10 +230,18 @@
               <option value="unknown">auto</option>
             </select>
           </label>
-          <input id="si-lyrics" type="text" class="select-ctrl" style="flex:1;" placeholder="Kirjoita laulun sanat tähän (jätä tyhjäksi instrumentaalille) — esim: Onko oikein kysyä miksi minut on tehty näin" title="Input 2: Lyrics sung along the Piano Roll melody" />
+          <input id="si-lyrics" type="text" class="select-ctrl" style="flex:1;min-width:160px;" placeholder="Kirjoita laulun sanat tähän (jätä tyhjäksi instrumentaalille) — esim: Onko oikein kysyä miksi minut on tehty näin" title="Input 2: Lyrics sung along the Piano Roll melody" />
+          <label style="white-space:nowrap;" title="Horizontal Piano Roll Zoom (or Ctrl+Wheel)">↔
+            <input id="pr-zoom-x" type="range" min="1" max="10" step="0.25" value="2.5" style="width:72px;vertical-align:middle;" />
+          </label>
+          <label style="white-space:nowrap;" title="Vertical Note Height (or Alt+Wheel)">↕
+            <input id="pr-zoom-y" type="range" min="10" max="30" step="1" value="18" style="width:64px;vertical-align:middle;" />
+          </label>
+          <button id="btn-pr-fit-sel" class="btn btn-xs" title="Zoom &amp; scroll Piano Roll to selected bar range">🎯 Fit Sel</button>
+          <button id="btn-pr-tall" class="btn btn-xs" title="Expand / shrink Piano Roll height">⤢ Expand</button>
         </div>
-        <div class="piano-roll-wrap">
-          <canvas id="piano-roll-canvas" height="230"></canvas>
+        <div id="piano-roll-wrap" class="piano-roll-wrap">
+          <canvas id="piano-roll-canvas"></canvas>
         </div>
       </div>
 

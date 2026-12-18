@@ -31,6 +31,8 @@
     symbolic: { notes: [], lyrics: [], abc: "" },
     prMinPitch: 36, // C2
     prMaxPitch: 84, // C6
+    prZoomX: 2.5,   // horizontal zoom multiplier (1..10)
+    prRowH: 18,     // vertical semitone row height in CSS px (10..30)
     prDrag: null,   // { mode: 'move' | 'resize', note, origStartTick, origDurTicks, origPitch, startX, startY }
     // WebAudio playback engine
     audioCtx: null,
@@ -548,33 +550,97 @@
 
   const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
   const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const PR_KEY_W = 46;
+  const PR_RULER_H = 18;
+
+  function prMetricsCss() {
+    const wrap = document.getElementById("piano-roll-wrap");
+    const wrapW = (wrap && wrap.clientWidth) ? wrap.clientWidth : 900;
+    const nBars = totalBarsCount();
+    const rows = state.prMaxPitch - state.prMinPitch + 1;
+    const barPx = Math.max(24, 44 * (state.prZoomX || 2.5));
+    const cssW = Math.max(wrapW - 2, Math.round(PR_KEY_W + nBars * barPx));
+    const gridCssW = Math.max(10, cssW - PR_KEY_W);
+    const effBarPx = gridCssW / nBars;
+    const rowH = Math.max(8, state.prRowH || 18);
+    const cssH = Math.round(PR_RULER_H + rows * rowH);
+    return { wrap, wrapW, nBars, rows, cssW, cssH, gridCssW, effBarPx, rowH };
+  }
+
+  function centerPianoRollView(focusSelection = true) {
+    const wrap = document.getElementById("piano-roll-wrap");
+    if (!wrap || !state.project) return;
+    const m = prMetricsCss();
+    // Scroll vertically to median note pitch (or C4..G4 for empty vocal/melody tracks)
+    const notes = state.symbolic.notes || [];
+    let targetPitch = 65; // F4 default
+    if (notes.length > 0) {
+      const sorted = notes.map((n) => n.pitch).sort((a, b) => a - b);
+      targetPitch = sorted[Math.floor(sorted.length / 2)];
+    }
+    const targetY = PR_RULER_H + (state.prMaxPitch - targetPitch) * m.rowH;
+    wrap.scrollTop = Math.max(0, targetY - wrap.clientHeight * 0.45);
+    if (focusSelection) {
+      const selX = PR_KEY_W + (state.selStart - 1) * m.effBarPx;
+      wrap.scrollLeft = Math.max(0, selX - 60);
+    }
+  }
 
   function drawPianoRoll() {
     if (!state.project) return;
-    const { w, h, dpr } = resizeCanvasToDisplay(elPRCanvas);
+    const m = prMetricsCss();
+    const dpr = window.devicePixelRatio || 1;
+    elPRCanvas.style.width = `${m.cssW}px`;
+    elPRCanvas.style.height = `${m.cssH}px`;
+    const w = Math.max(1, Math.round(m.cssW * dpr));
+    const h = Math.max(1, Math.round(m.cssH * dpr));
+    if (elPRCanvas.width !== w || elPRCanvas.height !== h) {
+      elPRCanvas.width = w;
+      elPRCanvas.height = h;
+    }
     const ctx = elPRCanvas.getContext("2d");
     ctx.clearRect(0, 0, w, h);
 
-    const keyW = 40 * dpr;
+    const keyW = PR_KEY_W * dpr;
+    const rulerH = PR_RULER_H * dpr;
     const gridW = Math.max(10, w - keyW);
-    const rows = state.prMaxPitch - state.prMinPitch + 1;
-    const rowH = h / rows;
-    const nBars = totalBarsCount();
+    const rowH = m.rowH * dpr;
+    const nBars = m.nBars;
     const barW = gridW / nBars;
+
+    // Top bar-number ruler
+    ctx.fillStyle = "#121721";
+    ctx.fillRect(0, 0, w, rulerH);
+    ctx.strokeStyle = "#293548";
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(0, rulerH);
+    ctx.lineTo(w, rulerH);
+    ctx.stroke();
 
     // Horizontal pitch rows + piano key strip
     for (let p = state.prMinPitch; p <= state.prMaxPitch; p++) {
-      const y = (state.prMaxPitch - p) * rowH;
+      const y = rulerH + (state.prMaxPitch - p) * rowH;
       const isBlack = BLACK_KEYS.has(p % 12);
       ctx.fillStyle = isBlack ? "#0d1119" : "#121824";
       ctx.fillRect(keyW, y, gridW, rowH);
 
+      // Subtle horizontal grid divider between rows
+      ctx.strokeStyle = p % 12 === 0 ? "#243044" : "#161e2c";
+      ctx.lineWidth = (p % 12 === 0 ? 1.1 : 0.6) * dpr;
+      ctx.beginPath();
+      ctx.moveTo(keyW, y + rowH);
+      ctx.lineTo(w, y + rowH);
+      ctx.stroke();
+
       ctx.fillStyle = isBlack ? "#1e293b" : "#cbd5e1";
       ctx.fillRect(0, y, keyW - 1, Math.max(1, rowH - 0.5));
-      if (p % 12 === 0) {
-        ctx.fillStyle = "#0f172a";
-        ctx.font = `700 ${Math.max(8, Math.min(11, rowH * 0.85)) * (1)}px ui-monospace, monospace`;
-        ctx.fillText(`C${Math.floor(p / 12) - 1}`, 4 * dpr, y + rowH - 1);
+      if (p % 12 === 0 || (!isBlack && m.rowH >= 15)) {
+        ctx.fillStyle = p % 12 === 0 ? "#020617" : "#475569";
+        const fontPx = Math.max(8, Math.min(11, m.rowH * 0.68)) * dpr;
+        ctx.font = `${p % 12 === 0 ? "700" : "500"} ${fontPx}px ui-monospace, monospace`;
+        const lbl = `${NOTE_NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
+        ctx.fillText(lbl, 4 * dpr, y + rowH - 3 * dpr);
       }
     }
 
@@ -582,26 +648,44 @@
     const sx = keyW + (state.selStart - 1) * barW;
     const sw = (state.selEnd - state.selStart) * barW;
     ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
-    ctx.fillRect(sx, 0, sw, h);
+    ctx.fillRect(sx, rulerH, sw, h - rulerH);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.28)";
+    ctx.fillRect(sx, 0, sw, rulerH);
 
-    // Vertical bar/beat lines
+    // Vertical bar/beat/sub-beat lines + bar numbers
     for (let b = 0; b < nBars; b++) {
       const bx = keyW + b * barW;
-      ctx.strokeStyle = "#293548";
+      ctx.strokeStyle = "#334155";
       ctx.lineWidth = 1.2 * dpr;
       ctx.beginPath();
       ctx.moveTo(bx, 0);
       ctx.lineTo(bx, h);
       ctx.stroke();
 
-      ctx.strokeStyle = "#182131";
-      ctx.lineWidth = 0.7 * dpr;
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = `600 ${10 * dpr}px ui-monospace, monospace`;
+      ctx.fillText(String(b + 1), bx + 4 * dpr, rulerH - 4 * dpr);
+
       for (let beat = 1; beat < 4; beat++) {
         const x = bx + (beat / 4) * barW;
+        ctx.strokeStyle = "#1e293b";
+        ctx.lineWidth = 0.8 * dpr;
         ctx.beginPath();
-        ctx.moveTo(x, 0);
+        ctx.moveTo(x, rulerH);
         ctx.lineTo(x, h);
         ctx.stroke();
+      }
+      if (m.effBarPx >= 110) {
+        ctx.strokeStyle = "#141b28";
+        ctx.lineWidth = 0.5 * dpr;
+        for (let sub = 1; sub < 16; sub++) {
+          if (sub % 4 === 0) continue;
+          const x = bx + (sub / 16) * barW;
+          ctx.beginPath();
+          ctx.moveTo(x, rulerH);
+          ctx.lineTo(x, h);
+          ctx.stroke();
+        }
       }
     }
 
@@ -613,13 +697,18 @@
     for (const n of state.symbolic.notes || []) {
       if (n.pitch < state.prMinPitch || n.pitch > state.prMaxPitch) continue;
       const x = keyW + (n.start_tick / ticksPerBar) * barW;
-      const nw = Math.max(4 * dpr, (n.duration_ticks / ticksPerBar) * barW);
-      const y = (state.prMaxPitch - n.pitch) * rowH;
+      const nw = Math.max(6 * dpr, (n.duration_ticks / ticksPerBar) * barW);
+      const y = rulerH + (state.prMaxPitch - n.pitch) * rowH;
       ctx.fillStyle = color;
-      ctx.fillRect(x + 1, y + 1, nw - 2, Math.max(2, rowH - 2));
+      ctx.fillRect(x + 1, y + 1, nw - 2, Math.max(3, rowH - 2));
       ctx.strokeStyle = "#0b0e14";
       ctx.lineWidth = 1 * dpr;
-      ctx.strokeRect(x + 1, y + 1, nw - 2, Math.max(2, rowH - 2));
+      ctx.strokeRect(x + 1, y + 1, nw - 2, Math.max(3, rowH - 2));
+      if (m.rowH >= 14 && nw >= 22 * dpr) {
+        ctx.fillStyle = "#0b0e14";
+        ctx.font = `700 ${Math.min(10, m.rowH * 0.58) * dpr}px ui-monospace, monospace`;
+        ctx.fillText(`${NOTE_NAMES[n.pitch % 12]}${Math.floor(n.pitch / 12) - 1}`, x + 3 * dpr, y + rowH - 3 * dpr);
+      }
     }
 
     // Playhead
@@ -661,7 +750,12 @@
     for (const p of document.querySelectorAll(".tab-panel")) {
       p.classList.toggle("active", p.id === `tab-${tabName}`);
     }
-    if (tabName === "piano-roll") drawPianoRoll();
+    if (tabName === "piano-roll") {
+      requestAnimationFrame(() => {
+        drawPianoRoll();
+        centerPianoRollView(true);
+      });
+    }
   }
 
   async function uploadIngestFile(file) {
@@ -763,6 +857,7 @@
       state.symbolic = sym;
       elAbcInput.value = sym.abc || "";
       drawPianoRoll();
+      centerPianoRollView(false);
     } catch (_) {}
   }
 
@@ -1155,7 +1250,7 @@
     const rect = elPRCanvas.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const y = ev.clientY - rect.top;
-    const keyW = 40;
+    const keyW = PR_KEY_W;
     const gridW = Math.max(10, rect.width - keyW);
     const nBars = totalBarsCount();
     const ppq = (state.project && state.project.ppq) || 960;
@@ -1163,8 +1258,8 @@
     const stepTicks = ppq / 4; // 1/16th grid
     const rawTick = ((x - keyW) / gridW) * nBars * ticksPerBar;
     const snappedTick = Math.max(0, Math.floor(rawTick / stepTicks) * stepTicks);
-    const rows = state.prMaxPitch - state.prMinPitch + 1;
-    const pitch = state.prMaxPitch - Math.floor((y / Math.max(1, rect.height)) * rows);
+    const rowH = Math.max(8, state.prRowH || 18);
+    const pitch = state.prMaxPitch - Math.floor((y - PR_RULER_H) / rowH);
     const ticksPerPx = (nBars * ticksPerBar) / gridW;
     return { x, y, keyW, rawTick, snappedTick, pitch, stepTicks, ticksPerPx };
   }
@@ -1197,7 +1292,12 @@
   elPRCanvas.addEventListener("mousedown", (ev) => {
     if (ev.button !== 0 || !state.project || !state.selectedTrackId) return;
     const coords = prEventToCoords(ev);
-    if (coords.x < coords.keyW || coords.pitch < state.prMinPitch || coords.pitch > state.prMaxPitch) return;
+    if (coords.y < PR_RULER_H) return;
+    if (coords.x < coords.keyW) {
+      if (coords.pitch >= state.prMinPitch && coords.pitch <= state.prMaxPitch) previewPitch(coords.pitch);
+      return;
+    }
+    if (coords.pitch < state.prMinPitch || coords.pitch > state.prMaxPitch) return;
 
     const hit = hitTestNote(coords);
     if (hit) {
@@ -1355,6 +1455,69 @@
   if (btnPrevGuide) btnPrevGuide.addEventListener("click", () => playGuidePreview(false));
   const btnPrevGuideMix = document.getElementById("btn-preview-guide-mix");
   if (btnPrevGuideMix) btnPrevGuideMix.addEventListener("click", () => playGuidePreview(true));
+
+  // Piano Roll Zoom (Horizontal, Vertical, Fit Selection, Expand Drawer, Ctrl/Alt+Wheel)
+  const elPRZoomX = document.getElementById("pr-zoom-x");
+  const elPRZoomY = document.getElementById("pr-zoom-y");
+  const elPRWrap = document.getElementById("piano-roll-wrap");
+  if (elPRZoomX) {
+    elPRZoomX.addEventListener("input", () => {
+      state.prZoomX = parseFloat(elPRZoomX.value) || 2.5;
+      drawPianoRoll();
+    });
+  }
+  if (elPRZoomY) {
+    elPRZoomY.addEventListener("input", () => {
+      state.prRowH = parseInt(elPRZoomY.value, 10) || 18;
+      drawPianoRoll();
+    });
+  }
+  const btnPRFitSel = document.getElementById("btn-pr-fit-sel");
+  if (btnPRFitSel) {
+    btnPRFitSel.addEventListener("click", () => {
+      if (!elPRWrap || !state.project) return;
+      const selBars = Math.max(1, state.selEnd - state.selStart);
+      const targetBarPx = Math.max(44, (elPRWrap.clientWidth - PR_KEY_W - 24) / selBars);
+      state.prZoomX = Math.max(1, Math.min(10, Math.round((targetBarPx / 44) * 4) / 4));
+      if (elPRZoomX) elPRZoomX.value = String(state.prZoomX);
+      drawPianoRoll();
+      centerPianoRollView(true);
+    });
+  }
+  const btnPRTall = document.getElementById("btn-pr-tall");
+  if (btnPRTall) {
+    btnPRTall.addEventListener("click", () => {
+      const drawer = document.querySelector(".drawer");
+      if (!drawer) return;
+      const tall = drawer.classList.toggle("tall");
+      btnPRTall.textContent = tall ? "⤡ Compact" : "⤢ Expand";
+      setTimeout(() => {
+        drawPianoRoll();
+        drawRuler();
+        drawAllTrackCanvases();
+      }, 160);
+    });
+  }
+  if (elPRWrap) {
+    elPRWrap.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ev.ctrlKey) {
+          ev.preventDefault();
+          const next = Math.max(1, Math.min(10, state.prZoomX + (ev.deltaY < 0 ? 0.5 : -0.5)));
+          state.prZoomX = Math.round(next * 4) / 4;
+          if (elPRZoomX) elPRZoomX.value = String(state.prZoomX);
+          drawPianoRoll();
+        } else if (ev.altKey) {
+          ev.preventDefault();
+          state.prRowH = Math.max(10, Math.min(30, state.prRowH + (ev.deltaY < 0 ? 2 : -2)));
+          if (elPRZoomY) elPRZoomY.value = String(state.prRowH);
+          drawPianoRoll();
+        }
+      },
+      { passive: false }
+    );
+  }
 
   if (elSiPreset) {
     elSiPreset.addEventListener("change", () => {
