@@ -736,3 +736,89 @@ def test_finnish_speech_f0_notes_and_dataset_discovery(tmp_path):
         tgt, g, _ref = render_pair_audio(p0, sample_rate=48000)
         assert len(tgt) == len(g) and len(g) > 48000 * 3
         assert float(np.max(np.abs(g))) > 0.05
+
+
+def test_stage4_gap_bridged_legato_finnish_guides(tmp_path):
+    """Verify Stage 4 consonant gap-bridging (`bridge_f0_rms_gaps` & `f0_rms_to_legato_phrase_notes`)
+    bridges short unvoiced consonant gaps (<= 160ms) while preserving genuine breath pauses (> 300ms)."""
+    import json
+    from daw_core.store import write_audio_file
+    from daw_instrument.dataset import discover_finnish_speech_pairs, render_pair_audio
+    from daw_instrument.guide_synth import (
+        bridge_f0_rms_gaps,
+        f0_rms_to_legato_phrase_notes,
+    )
+
+    hop = 0.02
+    n_frames = 150  # 3.0s
+    f0 = np.zeros(n_frames, dtype=np.float32)
+    rms = np.zeros(n_frames, dtype=np.float32)
+    # Phrase 1: voiced [10..30) @ 220 Hz, 100ms voiceless geminate gap [30..35), voiced [35..60) @ 261.6 Hz
+    f0[10:30] = 220.0
+    rms[10:30] = 0.4
+    f0[35:60] = 261.63
+    rms[35:60] = 0.4
+    # Genuine 400ms breath rest [60..80), then Phrase 2 [80..120) @ 293.66 Hz
+    f0[80:120] = 293.66
+    rms[80:120] = 0.4
+
+    bf0, brms = bridge_f0_rms_gaps(f0, rms, hop_sec=hop, max_gap_sec=0.16)
+    # Short 100ms consonant gap [30..35) MUST be bridged!
+    assert np.all(bf0[30:35] > 200.0)
+    assert np.all(brms[30:35] > 0.2)
+    # Long 400ms breath rest [60..80) MUST remain unvoiced/silent!
+    assert np.all(bf0[60:80] == 0.0)
+
+    l_notes = f0_rms_to_legato_phrase_notes(f0, rms, hop_sec=hop, max_gap_sec=0.16)
+    assert len(l_notes) >= 2
+    # Phrase 1 notes must touch seamlessly (no 100ms gap inside Phrase 1!)
+    p1_notes = [n for n in l_notes if n.end_sec <= 1.25]
+    assert len(p1_notes) >= 2
+    for a, b in zip(p1_notes, p1_notes[1:]):
+        assert abs(b.start_sec - a.end_sec) < 1e-3
+    # Breath rest around 1.20..1.60 must stay open!
+    p2_notes = [n for n in l_notes if n.start_sec >= 1.50]
+    assert len(p2_notes) >= 1
+    assert p2_notes[0].start_sec - p1_notes[-1].end_sec >= 0.30
+
+    # End-to-end Stage 4 discovery + rendering of f0_legato_notes & f0_legato
+    sr = 24000
+    t = np.arange(sr * 4, dtype=np.float32) / float(sr)
+    sig = (0.25 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+    # Punch a 100ms voiceless consonant gap at 1.5..1.6s
+    sig[int(1.5 * sr) : int(1.6 * sr)] = 0.0
+    fi_root = tmp_path / "fi_s4"
+    fi_root.mkdir()
+    recs = []
+    for i in range(12):
+        wp = fi_root / f"u{i}.wav"
+        write_audio_file(wp, np.stack([sig, sig], axis=-1), sr)
+        recs.append({
+            "id": f"u{i}",
+            "wav_path": str(wp),
+            "text": "Suosikkikonvehtini sotien hulluuteen kadonneet.",
+            "duration_sec": 4.0,
+            "speaker_id": f"spk_{i % 3}",
+            "gender": "male" if i % 2 == 0 else "female",
+            "source": "fleurs",
+        })
+    (fi_root / "manifest.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    tr, va = discover_finnish_speech_pairs(
+        fi_root,
+        max_train_pairs=12,
+        val_fraction=0.25,
+        legato_notes_fraction=0.65,
+        legato_f0_fraction=0.20,
+        f0_notes_fraction=0.15,
+        neutral_vocal_tag_fraction=0.35,
+        seed=104,
+    )
+    modes = {p.guide_mode for p in tr + va}
+    assert "f0_legato_notes" in modes
+    assert any(p.lyrics.startswith("[Verse]\n") for p in tr + va)
+    for mode in ("f0_legato_notes", "f0_legato"):
+        p0 = tr[0]
+        p0.guide_mode = mode
+        tgt, g, _ref = render_pair_audio(p0, sample_rate=48000)
+        assert len(tgt) == len(g) and float(np.max(np.abs(g))) > 0.05

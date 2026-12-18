@@ -20,7 +20,9 @@ from daw_core.store import read_audio_file
 from . import SUPER_INSTRUMENT_INSTRUCTION
 from .guide_synth import (
     GuideNote,
+    bridge_f0_rms_gaps,
     extract_f0_rms,
+    f0_rms_to_legato_phrase_notes,
     f0_rms_to_quantized_notes,
     measure_polyphony,
     parse_midi_file,
@@ -808,6 +810,9 @@ def discover_finnish_speech_pairs(
     max_train_pairs: int = 1200,
     val_fraction: float = 0.07,
     f0_notes_fraction: float = 0.5,
+    legato_notes_fraction: float = 0.0,
+    legato_f0_fraction: float = 0.0,
+    neutral_vocal_tag_fraction: float = 0.0,
     seed: int = 42,
 ) -> tuple[list[TrainingPair], list[TrainingPair]]:
     """Build disentangled Finnish speech TrainingPairs from `<finnish_root>/manifest.jsonl`.
@@ -911,17 +916,34 @@ def discover_finnish_speech_pairs(
         for idx, rec in enumerate(recs, start=1):
             gender = str(rec.get("gender", "unknown")).lower()
             g_word = "male" if gender == "male" else ("female" if gender == "female" else "natural")
-            caption = (
-                f"solo natural expressive {g_word} spoken word voice in finnish, "
-                "clear crisp native finnish pronunciation, dry studio vocal only, no instruments"
-            )
+            use_neutral_tag = rng.random() < neutral_vocal_tag_fraction
+            if use_neutral_tag:
+                caption = (
+                    f"solo natural expressive {g_word} voice in finnish, "
+                    "clear crisp native finnish articulation, dry studio vocal only, no instruments"
+                )
+                lyr_tag = "[Verse]"
+            else:
+                caption = (
+                    f"solo natural expressive {g_word} spoken word voice in finnish, "
+                    "clear crisp native finnish pronunciation, dry studio vocal only, no instruments"
+                )
+                lyr_tag = "[Spoken Word]"
             spk = str(rec.get("speaker_id") or "")
             ref_cands = [c for c in pool_by_spk.get(spk, []) if c["wav_path"] != rec["wav_path"]]
             if not ref_cands:
                 ref_cands = [c for c in pool_by_gender.get(gender, []) if c["wav_path"] != rec["wav_path"]]
             ref_rec = rng.choice(ref_cands) if ref_cands else None
             use_ref = ref_rec is not None and rng.random() < 0.65
-            g_mode = "f0_notes" if rng.random() < f0_notes_fraction else "f0"
+            r_mode = rng.random()
+            if r_mode < legato_notes_fraction:
+                g_mode = "f0_legato_notes"
+            elif r_mode < legato_notes_fraction + legato_f0_fraction:
+                g_mode = "f0_legato"
+            elif r_mode < legato_notes_fraction + legato_f0_fraction + f0_notes_fraction:
+                g_mode = "f0_notes"
+            else:
+                g_mode = "f0"
             dur = float(rec["duration_sec"])
             ref_end = min(8.0, float(ref_rec["duration_sec"])) if (use_ref and ref_rec is not None) else 0.0
             out.append(
@@ -940,7 +962,7 @@ def discover_finnish_speech_pairs(
                     ref_audio_path=str(ref_rec["wav_path"]) if (use_ref and ref_rec is not None) else None,
                     ref_start_sec=0.0,
                     ref_end_sec=round(ref_end, 3),
-                    lyrics=f"[Spoken Word]\n{rec['text'].strip()}",
+                    lyrics=f"{lyr_tag}\n{rec['text'].strip()}",
                     vocal_language="fi",
                     guide_mode=g_mode,
                     poly_fraction=0.0,
@@ -1421,6 +1443,18 @@ def render_pair_audio(
     if pair.guide_mode == "f0":
         f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0 if pair.vocal_language == "fi" else 1400.0)
         guide_seg = render_f0_rms_to_guide(f0, rms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
+    elif pair.guide_mode == "f0_legato":
+        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0)
+        bf0, brms = bridge_f0_rms_gaps(f0, rms, hop_sec=0.02, max_gap_sec=0.18)
+        guide_seg = render_f0_rms_to_guide(bf0, brms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
+    elif pair.guide_mode == "f0_legato_notes":
+        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0)
+        l_notes = f0_rms_to_legato_phrase_notes(f0, rms, hop_sec=0.02, max_gap_sec=0.18)
+        if l_notes:
+            guide_seg = render_notes_to_guide(l_notes, dur_sec, sample_rate=sample_rate, attack_ms=10.0, release_ms=14.0)
+        else:
+            bf0, brms = bridge_f0_rms_gaps(f0, rms, hop_sec=0.02, max_gap_sec=0.18)
+            guide_seg = render_f0_rms_to_guide(bf0, brms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
     elif pair.guide_mode == "f0_notes":
         f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0)
         q_notes = f0_rms_to_quantized_notes(f0, rms, hop_sec=0.02)

@@ -523,3 +523,156 @@ def f0_rms_to_quantized_notes(
             )
         i = j
     return notes
+
+
+def bridge_f0_rms_gaps(
+    f0_hz: np.ndarray,
+    rms: np.ndarray,
+    hop_sec: float = 0.02,
+    *,
+    max_gap_sec: float = 0.16,
+    rms_bridge_factor: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bridge short unvoiced consonant gaps (<= max_gap_sec, e.g. k/p/t/s/h/kk/tt) across F0 and RMS.
+
+    Genuine breath pauses (> max_gap_sec) remain unvoiced/silent so phrase boundaries stay intact,
+    while intra-word and intra-phrase voiceless consonants no longer cut the guide signal to zero.
+    This teaches the LoRA to infer Finnish word boundaries, geminates, and consonants from the
+    lyrics text over smooth musical Piano Roll guides.
+    """
+    f0 = np.asarray(f0_hz, dtype=np.float32).copy()
+    rv = np.asarray(rms, dtype=np.float32).copy()
+    n = len(f0)
+    if n == 0:
+        return f0, rv
+
+    max_rms = float(np.max(rv)) + 1e-9
+    voiced = (f0 > 20.0) & (rv >= 0.05 * max_rms)
+    max_gap_frames = max(1, int(round(max_gap_sec / max(1e-4, hop_sec))))
+
+    i = 0
+    while i < n:
+        if voiced[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not voiced[j]:
+            j += 1
+        # Bridge only interior gaps strictly bounded by voiced frames on both sides
+        gap_len = j - i
+        if i > 0 and j < n and gap_len <= max_gap_frames:
+            f_left, f_right = float(f0[i - 1]), float(f0[j])
+            r_left, r_right = float(rv[i - 1]), float(rv[j])
+            alpha = np.linspace(0.0, 1.0, gap_len + 2, dtype=np.float32)[1:-1]
+            f0[i:j] = f_left * (1.0 - alpha) + f_right * alpha
+            rv[i:j] = np.maximum(rv[i:j], (r_left * (1.0 - alpha) + r_right * alpha) * float(rms_bridge_factor))
+        i = j
+
+    return f0, rv
+
+
+def f0_rms_to_legato_phrase_notes(
+    f0_hz: np.ndarray,
+    rms: np.ndarray,
+    hop_sec: float = 0.02,
+    *,
+    max_gap_sec: float = 0.18,
+    min_note_sec: float = 0.12,
+    smooth_frames: int = 7,
+    merge_short_step_sec: float = 0.20,
+) -> list[GuideNote]:
+    """Quantize F0/RMS into gap-bridged, smooth legato Piano Roll notes.
+
+    1. Bridges short unvoiced consonant gaps (<= max_gap_sec) so `k/p/t/s/h/kk/tt` do NOT punch
+       holes in the guide audio — matching GTSinger musical notes and user-drawn Piano Roll melodies.
+    2. Applies median pitch smoothing (`smooth_frames`) to strip speech micro-jitter.
+    3. Absorbs tiny transient segments (< min_note_sec) and brief 1-semitone passing blips
+       (< merge_short_step_sec) into touching neighbors so phrases flow as clean connected legato notes.
+    """
+    bf0, brms = bridge_f0_rms_gaps(f0_hz, rms, hop_sec=hop_sec, max_gap_sec=max_gap_sec)
+    raw_notes = f0_rms_to_quantized_notes(
+        bf0,
+        brms,
+        hop_sec=hop_sec,
+        min_note_sec=max(0.04, min_note_sec * 0.5),
+        smooth_frames=smooth_frames,
+    )
+    if not raw_notes:
+        return []
+
+    # Merge tiny touching blips (< min_note_sec) or short 1-semitone passing wobbles cleanly into neighbors
+    merged: list[list[float | int]] = [
+        [n.start_sec, n.end_sec, n.pitch, n.velocity] for n in raw_notes
+    ]
+    changed = True
+    while changed and len(merged) > 1:
+        changed = False
+        i = 0
+        while i < len(merged):
+            s0, s1, p, v = merged[i]
+            dur = float(s1) - float(s0)
+            prev_touch = i > 0 and (float(s0) - float(merged[i - 1][1])) <= hop_sec * 1.5
+            next_touch = i + 1 < len(merged) and (float(merged[i + 1][0]) - float(s1)) <= hop_sec * 1.5
+            is_tiny = dur < min_note_sec
+            is_wobble = (
+                dur < merge_short_step_sec
+                and (
+                    (prev_touch and abs(int(p) - int(merged[i - 1][2])) <= 1)
+                    or (next_touch and abs(int(p) - int(merged[i + 1][2])) <= 1)
+                )
+            )
+            if (is_tiny or is_wobble) and (prev_touch or next_touch):
+                # Prefer merging into the neighbor with closer pitch (tie-break: longer neighbor)
+                choose_prev = prev_touch
+                if prev_touch and next_touch:
+                    dp_prev = abs(int(p) - int(merged[i - 1][2]))
+                    dp_next = abs(int(p) - int(merged[i + 1][2]))
+                    if dp_next < dp_prev:
+                        choose_prev = False
+                    elif dp_next == dp_prev:
+                        dur_prev = float(merged[i - 1][1]) - float(merged[i - 1][0])
+                        dur_next = float(merged[i + 1][1]) - float(merged[i + 1][0])
+                        choose_prev = dur_prev >= dur_next
+                if choose_prev:
+                    merged[i - 1][1] = float(s1)
+                else:
+                    merged[i + 1][0] = float(s0)
+                merged.pop(i)
+                changed = True
+                continue
+            i += 1
+
+    # Collapse any adjacent touching notes that ended up with identical pitch after merges
+    final_notes: list[GuideNote] = []
+    for s0, s1, p, v in merged:
+        if final_notes and final_notes[-1].pitch == int(p) and (float(s0) - final_notes[-1].end_sec) <= hop_sec * 1.5:
+            prev = final_notes[-1]
+            final_notes[-1] = GuideNote(
+                start_sec=prev.start_sec,
+                end_sec=round(float(s1), 4),
+                pitch=prev.pitch,
+                velocity=round(0.5 * (prev.velocity + float(v)), 3),
+            )
+        elif (float(s1) - float(s0)) >= min_note_sec * 0.75:
+            final_notes.append(
+                GuideNote(
+                    start_sec=round(float(s0), 4),
+                    end_sec=round(float(s1), 4),
+                    pitch=int(p),
+                    velocity=round(float(v), 3),
+                )
+            )
+
+    # Ensure consecutive notes inside the same phrase touch seamlessly (zero micro-gaps)
+    for idx in range(len(final_notes) - 1):
+        cur = final_notes[idx]
+        nxt = final_notes[idx + 1]
+        if 0.0 < (nxt.start_sec - cur.end_sec) <= max_gap_sec:
+            final_notes[idx] = GuideNote(
+                start_sec=cur.start_sec,
+                end_sec=nxt.start_sec,
+                pitch=cur.pitch,
+                velocity=cur.velocity,
+            )
+
+    return final_notes

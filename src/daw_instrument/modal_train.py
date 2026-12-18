@@ -1188,6 +1188,12 @@ def preprocess_stage3_fi(
     config_path: str = "acestep-v15-xl-base",
     source_run: str = "stage2_xl_super",
     max_fi_train_pairs: int = 1200,
+    shared_subdir: str = "stage3_fi_shared",
+    f0_notes_fraction: float = 0.5,
+    legato_notes_fraction: float = 0.0,
+    legato_f0_fraction: float = 0.0,
+    neutral_vocal_tag_fraction: float = 0.0,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Encode ONLY the new Finnish speech pairs and merge them with Stage 2 shards + encoder cache."""
     import torch
@@ -1206,7 +1212,7 @@ def preprocess_stage3_fi(
     fi_root = Path(VOL_MOUNT) / "finnish_speech"
     src_root = Path(VOL_MOUNT) / "tensors" / source_run
     out_root = Path(VOL_MOUNT) / "tensors" / run_name
-    fi_shared_root = Path(VOL_MOUNT) / "tensors" / "stage3_fi_shared"
+    fi_shared_root = Path(VOL_MOUNT) / "tensors" / shared_subdir
     out_root.mkdir(parents=True, exist_ok=True)
     fi_shared_root.mkdir(parents=True, exist_ok=True)
 
@@ -1215,14 +1221,22 @@ def preprocess_stage3_fi(
         raise RuntimeError(f"Missing {src_manifest_p}. Run Stage 2 preprocess for {source_run} first.")
     src_manifest = json.loads(src_manifest_p.read_text(encoding="utf-8"))
 
-    # Discover deterministic Finnish pairs (shared across XL & Turbo runs!)
+    # Discover deterministic Finnish pairs (shared across runs using the same shared_subdir!)
     fi_tr_jsonl = fi_shared_root / "fi_pairs_train.jsonl"
     fi_va_jsonl = fi_shared_root / "fi_pairs_val.jsonl"
     if fi_tr_jsonl.is_file() and fi_va_jsonl.is_file():
         fi_train = load_pairs_jsonl(fi_tr_jsonl)
         fi_val = load_pairs_jsonl(fi_va_jsonl)
     else:
-        fi_train, fi_val = discover_finnish_speech_pairs(fi_root, max_train_pairs=max_fi_train_pairs, seed=42)
+        fi_train, fi_val = discover_finnish_speech_pairs(
+            fi_root,
+            max_train_pairs=max_fi_train_pairs,
+            f0_notes_fraction=f0_notes_fraction,
+            legato_notes_fraction=legato_notes_fraction,
+            legato_f0_fraction=legato_f0_fraction,
+            neutral_vocal_tag_fraction=neutral_vocal_tag_fraction,
+            seed=seed,
+        )
         if not fi_train:
             raise RuntimeError(f"No Finnish speech pairs found in {fi_root}. Run setup_stage3_fi first.")
         save_pairs_jsonl(fi_train, fi_tr_jsonl)
@@ -2665,9 +2679,50 @@ def main(
                 max_pairs_per_class=max_pairs_per_slakh_class,
             )
         )
-    if stage in ("setup_fi", "stage3_xl", "stage3_turbo", "stage3_all"):
-        print("==> Stage 3 (1/3): setup_stage3_fi (FLEURS fi_fi + CSS10 Finnish)", flush=True)
+    if stage in ("setup_fi", "stage3_xl", "stage3_turbo", "stage3_all", "stage4_xl"):
+        print("==> Stage 3/4 (1/3): setup_stage3_fi (FLEURS fi_fi + CSS10 Finnish)", flush=True)
         print(setup_stage3_fi.remote())
+    if stage in ("preprocess_stage4_xl", "stage4_xl"):
+        eff_run = "stage4_fi_xl" if run_name == "stage0" else run_name
+        print(
+            f"==> Stage 4 XL (2/3): preprocess_stage3_fi ({eff_run}, gap-bridged legato Finnish, 2400 pairs)",
+            flush=True,
+        )
+        print(
+            preprocess_stage3_fi.remote(
+                run_name=eff_run,
+                config_path="acestep-v15-xl-base",
+                source_run="stage2_xl_super",
+                max_fi_train_pairs=2400,
+                shared_subdir="stage4_fi_legato_shared",
+                legato_notes_fraction=0.65,
+                legato_f0_fraction=0.20,
+                f0_notes_fraction=0.15,
+                neutral_vocal_tag_fraction=0.35,
+                seed=104,
+            )
+        )
+    if stage in ("train_stage4_xl", "stage4_xl"):
+        eff_run = "stage4_fi_xl" if run_name == "stage0" else run_name
+        eff_epochs = 12 if epochs == 20 else epochs
+        eff_lr = 5.0e-5 if lr == 1.5e-4 else lr
+        eff_epoch_samples = 4800 if epoch_samples == 0 else epoch_samples
+        init_p = f"{VOL_MOUNT}/runs/stage3_fi_xl/final/adapter"
+        print(
+            f"==> Stage 4 XL (3/3): train_lora_xl ({eff_run}, warm-start={init_p}, epochs={eff_epochs}, lr={eff_lr})",
+            flush=True,
+        )
+        res = train_lora_xl.remote(
+            run_name=eff_run,
+            epochs=eff_epochs,
+            lr=eff_lr,
+            rank=48,
+            alpha=96,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+            init_from_adapter=init_p,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
     if stage in ("preprocess_stage3_xl", "stage3_xl", "stage3_all"):
         eff_run = "stage3_fi_xl" if run_name == "stage0" else run_name
         print(f"==> Stage 3 XL (2/3): preprocess_stage3_fi ({eff_run})", flush=True)
