@@ -51,8 +51,13 @@ def _read_vlq(data: bytes, pos: int) -> tuple[int, int]:
             return val, pos
 
 
-def parse_midi_file(path: Path | str) -> list[GuideNote]:
-    """Parse a Standard MIDI File (Type 0 or Type 1) into time-domain GuideNotes with tempo-map support."""
+def parse_midi_file(
+    path: Path | str,
+    *,
+    apply_sustain_pedal: bool = True,
+    max_sustain_sec: float = 8.0,
+) -> list[GuideNote]:
+    """Parse a Standard MIDI File (Type 0 or Type 1) into time-domain GuideNotes with tempo-map & CC64 sustain."""
     raw = Path(path).read_bytes()
     if len(raw) < 14 or raw[:4] != b"MThd":
         raise ValueError(f"Not a valid MIDI file: {path}")
@@ -64,7 +69,8 @@ def parse_midi_file(path: Path | str) -> list[GuideNote]:
 
     pos = 8 + hdr_len
     tempo_events: list[tuple[int, int]] = [(0, 500_000)]  # (tick, us_per_quarter) default 120 BPM
-    raw_note_events: list[tuple[int, int, int, int]] = []  # (tick, is_on, pitch, vel)
+    # (tick, order, channel, kind, d1, d2) where kind: 0=note_off, 1=cc64, 2=note_on
+    raw_events: list[tuple[int, int, int, int, int, int]] = []
 
     for _ in range(n_tracks):
         if pos + 8 > len(raw) or raw[pos : pos + 4] != b"MTrk":
@@ -107,6 +113,7 @@ def parse_midi_file(path: Path | str) -> list[GuideNote]:
                 p += slen
             else:
                 ev_type = status & 0xF0
+                channel = status & 0x0F
                 if ev_type in (0xC0, 0xD0):
                     p += 1
                 elif ev_type in (0x80, 0x90, 0xA0, 0xB0, 0xE0):
@@ -115,9 +122,11 @@ def parse_midi_file(path: Path | str) -> list[GuideNote]:
                     d1, d2 = raw[p], raw[p + 1]
                     p += 2
                     if ev_type == 0x90 and d2 > 0:
-                        raw_note_events.append((tick, 1, d1, d2))
+                        raw_events.append((tick, 2, channel, 2, d1, d2))
                     elif ev_type == 0x80 or (ev_type == 0x90 and d2 == 0):
-                        raw_note_events.append((tick, 0, d1, 0))
+                        raw_events.append((tick, 0, channel, 0, d1, 0))
+                    elif ev_type == 0xB0 and d1 == 64 and apply_sustain_pedal:
+                        raw_events.append((tick, 1, channel, 1, d1, d2))
                 else:
                     break
         pos = trk_end
@@ -148,32 +157,90 @@ def parse_midi_file(path: Path | str) -> list[GuideNote]:
                 break
         return seg_secs[idx] + ((t_tick - seg_ticks[idx]) / float(tpq)) * (seg_us[idx] / 1_000_000.0)
 
-    # Sort events so Note Off precedes Note On at identical ticks
-    raw_note_events.sort(key=lambda x: (x[0], x[1]))
-    active: dict[int, list[tuple[int, int]]] = {}
+    # Sort events so Note Off precedes CC64 which precedes Note On at identical ticks
+    raw_events.sort(key=lambda x: (x[0], x[1]))
+    active: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    sustained: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    pedal_down: dict[int, bool] = {}
     notes: list[GuideNote] = []
 
-    for tick, is_on, pitch, vel in raw_note_events:
-        if is_on:
-            active.setdefault(pitch, []).append((tick, vel))
-        else:
-            stack = active.get(pitch)
+    def _emit_note(start_tick: int, end_tick: int, pitch: int, vel: int, cap_sec: float | None = None) -> None:
+        s0 = tick_to_sec(start_tick)
+        s1 = tick_to_sec(end_tick)
+        if cap_sec is not None:
+            s1 = min(s1, s0 + cap_sec)
+        if s1 > s0 + 1e-4:
+            notes.append(
+                GuideNote(
+                    start_sec=s0,
+                    end_sec=s1,
+                    pitch=pitch,
+                    velocity=max(0.05, min(1.0, vel / 127.0)),
+                )
+            )
+
+    last_tick = 0
+    for tick, _ord, ch, kind, d1, d2 in raw_events:
+        last_tick = max(last_tick, tick)
+        if kind == 2:  # Note On
+            key = (ch, d1)
+            # Re-striking a sustained pitch ends the previous sustained ring cleanly
+            if key in sustained:
+                for st_tick, st_vel in sustained.pop(key):
+                    _emit_note(st_tick, tick, d1, st_vel, cap_sec=max_sustain_sec)
+            active.setdefault(key, []).append((tick, d2))
+        elif kind == 0:  # Note Off
+            key = (ch, d1)
+            stack = active.get(key)
             if stack:
                 start_tick, start_vel = stack.pop(0)
-                s0 = tick_to_sec(start_tick)
-                s1 = tick_to_sec(tick)
-                if s1 > s0 + 1e-4:
-                    notes.append(
-                        GuideNote(
-                            start_sec=s0,
-                            end_sec=s1,
-                            pitch=pitch,
-                            velocity=max(0.05, min(1.0, start_vel / 127.0)),
-                        )
-                    )
+                if apply_sustain_pedal and pedal_down.get(ch, False):
+                    sustained.setdefault(key, []).append((start_tick, start_vel))
+                else:
+                    _emit_note(start_tick, tick, d1, start_vel)
+        elif kind == 1:  # CC 64 Sustain Pedal
+            is_down = d2 >= 64
+            was_down = pedal_down.get(ch, False)
+            if was_down and not is_down:
+                for key in [k for k in sustained if k[0] == ch]:
+                    pitch = key[1]
+                    for st_tick, st_vel in sustained.pop(key):
+                        _emit_note(st_tick, tick, pitch, st_vel, cap_sec=max_sustain_sec)
+            pedal_down[ch] = is_down
+
+    # Flush any notes still held by sustain pedal at end-of-track
+    for (_ch, pitch), items in sustained.items():
+        for st_tick, st_vel in items:
+            _emit_note(st_tick, last_tick, pitch, st_vel, cap_sec=max_sustain_sec)
 
     notes.sort(key=lambda n: (n.start_sec, n.pitch))
     return notes
+
+
+def measure_polyphony(
+    notes: Sequence[GuideNote],
+    start_sec: float,
+    end_sec: float,
+    *,
+    step_sec: float = 0.05,
+) -> tuple[float, int]:
+    """Return `(poly_fraction, max_simultaneous_notes)` over `[start_sec, end_sec)`."""
+    if end_sec <= start_sec or not notes:
+        return 0.0, 0
+    window_notes = [n for n in notes if n.end_sec > start_sec and n.start_sec < end_sec]
+    if not window_notes:
+        return 0.0, 0
+    n_steps = max(1, int(round((end_sec - start_sec) / max(1e-3, step_sec))))
+    times = start_sec + (np.arange(n_steps, dtype=np.float64) + 0.5) * step_sec
+    counts = np.zeros(n_steps, dtype=np.int32)
+    for n in window_notes:
+        mask = (times >= n.start_sec) & (times < n.end_sec)
+        counts[mask] += 1
+    active_frames = int(np.sum(counts > 0))
+    if active_frames == 0:
+        return 0.0, 0
+    poly_frames = int(np.sum(counts >= 2))
+    return float(poly_frames) / float(active_frames), int(np.max(counts))
 
 
 def notes_from_daw_events(

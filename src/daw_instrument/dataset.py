@@ -21,6 +21,7 @@ from . import SUPER_INSTRUMENT_INSTRUCTION
 from .guide_synth import (
     GuideNote,
     extract_f0_rms,
+    measure_polyphony,
     parse_midi_file,
     render_f0_rms_to_guide,
     render_notes_to_guide,
@@ -86,6 +87,8 @@ class TrainingPair:
     lyrics: str = "[Instrumental]"
     vocal_language: str = "unknown"
     guide_mode: str = "midi"  # "midi" | "f0"
+    poly_fraction: float = 0.0
+    max_voices: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -246,12 +249,12 @@ def _active_windows_for_stem(
     hop_sec: float = 8.0,
     min_rms: float = 0.008,
     min_notes: int = 4,
-    sample_rate: int = 48000,
+    sample_rate: int | None = None,
 ) -> list[tuple[float, float]]:
     """Return `[start_sec, end_sec)` windows that have audible audio and enough note activity."""
     audio, sr = read_audio_file(stem.audio_path, target_sr=sample_rate)
     notes = load_notes_any(stem.notes_path)
-    dur = float(len(audio)) / float(sr)
+    dur = float(len(audio)) / float(max(1, sr))
     if dur < window_sec:
         eff_win = max(4.0, dur)
         starts = [0.0]
@@ -296,23 +299,36 @@ def build_disjoint_pairs(
     min_notes: int = 4,
 ) -> tuple[list[TrainingPair], list[TrainingPair]]:
     """Build strictly disjoint `(Input 1: timbre ref, Input 2: guide notes) -> solo stem` train/val pairs."""
+    from concurrent.futures import ThreadPoolExecutor
+
     rng = random.Random(seed)
     piece_ids = sorted({s.piece_id for s in stems})
     rng.shuffle(piece_ids)
     n_val_pieces = max(1, int(round(len(piece_ids) * val_fraction))) if len(piece_ids) > 1 else 0
     val_pieces = set(piece_ids[:n_val_pieces])
 
-    # Collect active windows per stem
+    def _scan_one(s: StemEntry) -> tuple[StemEntry, list[tuple[float, float]]]:
+        try:
+            wins = _active_windows_for_stem(
+                s,
+                window_sec=window_sec,
+                hop_sec=hop_sec,
+                min_rms=min_rms,
+                min_notes=min_notes,
+            )
+        except Exception:
+            wins = []
+        return s, wins
+
+    # Collect active windows per stem in parallel while preserving deterministic stem order
     windows_by_stem: dict[str, list[tuple[float, float]]] = {}
     stems_by_split_inst: dict[tuple[str, str], list[StemEntry]] = {}
-    for s in stems:
-        wins = _active_windows_for_stem(
-            s,
-            window_sec=window_sec,
-            hop_sec=hop_sec,
-            min_rms=min_rms,
-            min_notes=min_notes,
-        )
+    if len(stems) >= 8:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            scanned = list(pool.map(_scan_one, stems))
+    else:
+        scanned = [_scan_one(s) for s in stems]
+    for s, wins in scanned:
         if not wins:
             continue
         windows_by_stem[s.stem_id] = wins
@@ -655,16 +671,554 @@ def discover_guitarset_stems(guitarset_root: Path | str, *, sample_rate: int = 4
     return entries
 
 
+SLAKH_INSTRUMENTS: dict[str, tuple[str, str]] = {
+    "piano_ac": (
+        "acoustic piano",
+        "solo acoustic grand piano, rich natural piano tone, clean studio recording, single instrument only",
+    ),
+    "epiano": (
+        "electric piano",
+        "solo warm electric piano rhodes wurlitzer, vintage keys tone, clean studio recording, single instrument only",
+    ),
+    "organ": (
+        "electric organ",
+        "solo expressive hammond electric organ, warm keys tone, clean studio recording, single instrument only",
+    ),
+    "gtr_ac": (
+        "acoustic guitar",
+        "solo warm expressive steel-string acoustic guitar, clean studio recording, single instrument only",
+    ),
+    "gtr_el_clean": (
+        "clean electric guitar",
+        "solo clean electric guitar, warm jazz and pop amp tone, clean studio recording, single instrument only",
+    ),
+    "gtr_el_dist": (
+        "distorted electric guitar",
+        "solo overdriven distorted electric rock guitar, expressive crunchy amp tone, clean studio recording, single instrument only",
+    ),
+    "bass_el": (
+        "electric bass",
+        "solo deep punchy electric bass guitar, warm fingered bass groove, clean studio recording, single instrument only",
+    ),
+    "bass_synth": (
+        "synth bass",
+        "solo deep warm analog synth bass, punchy electronic bassline, clean studio recording, single instrument only",
+    ),
+    "synth_lead": (
+        "synth lead",
+        "solo expressive analog synthesizer lead, bright electronic synth melody, clean studio recording, single instrument only",
+    ),
+    "synth_pad": (
+        "synth pad",
+        "solo lush warm atmospheric synthesizer pad chords, smooth electronic synth texture, clean studio recording, single instrument only",
+    ),
+    "strings_ens": (
+        "string ensemble",
+        "solo warm orchestral string section, lush bowed strings ensemble, clean studio recording, single instrument only",
+    ),
+    "brass_ens": (
+        "brass section",
+        "solo rich warm brass horn section, expressive horns, clean studio recording, single instrument only",
+    ),
+}
+
+_INSTRUMENT_FAMILY_MAP: dict[str, str] = {
+    "vn": "strings_solo",
+    "va": "strings_solo",
+    "vc": "strings_solo",
+    "db": "strings_solo",
+    "strings_ens": "strings_ens",
+    "fl": "woodwinds",
+    "ob": "woodwinds",
+    "cl": "woodwinds",
+    "bn": "woodwinds",
+    "sax": "woodwinds",
+    "tpt": "brass",
+    "hn": "brass",
+    "tbn": "brass",
+    "tba": "brass",
+    "brass_ens": "brass",
+    "gtr_ac": "guitar_ac",
+    "gtr_el_clean": "guitar_el",
+    "gtr_el_dist": "guitar_el",
+    "bass_el": "bass",
+    "bass_synth": "bass",
+    "piano_ac": "keys",
+    "epiano": "keys",
+    "organ": "keys",
+    "synth_lead": "synth",
+    "synth_pad": "synth",
+}
+
+
+def instrument_family(instrument_code: str) -> str:
+    """Map an instrument code (e.g. `voc_en`, `gtr_el_dist`, `vn`) to its canonical balancing family."""
+    code = str(instrument_code or "").strip().lower()
+    if code.startswith("voc_"):
+        return "vocals"
+    return _INSTRUMENT_FAMILY_MAP.get(code, code or "other")
+
+
+def classify_slakh_program(
+    program_num: int | None,
+    *,
+    inst_class: str = "",
+    midi_program_name: str = "",
+    is_drum: bool = False,
+) -> tuple[str, str, str] | None:
+    """Map a Slakh2100 stem metadata entry to `(instrument_code, instrument_name, caption)` or `None` to skip."""
+    if is_drum:
+        return None
+    ic = inst_class.strip().lower()
+    mp = midi_program_name.strip().lower()
+    if "drum" in ic or "percuss" in ic or "sound effect" in ic or "sound effect" in mp:
+        return None
+
+    code: str | None = None
+    if program_num is not None and 0 <= program_num <= 127:
+        p = int(program_num)
+        if p in (0, 1, 2, 3, 6, 7):
+            code = "piano_ac"
+        elif p in (4, 5):
+            code = "epiano"
+        elif 16 <= p <= 23:
+            code = "organ"
+        elif p in (24, 25):
+            code = "gtr_ac"
+        elif p in (26, 27, 28):
+            code = "gtr_el_clean"
+        elif p in (29, 30, 31):
+            code = "gtr_el_dist"
+        elif 32 <= p <= 37:
+            code = "bass_el"
+        elif p in (38, 39):
+            code = "bass_synth"
+        elif 40 <= p <= 51:
+            code = "strings_ens"
+        elif 56 <= p <= 63:
+            code = "brass_ens"
+        elif 80 <= p <= 87:
+            code = "synth_lead"
+        elif 88 <= p <= 103:
+            code = "synth_pad"
+        else:
+            # Skip synthetic woodwinds (URMP provides real acoustic ones) & GM SFX/percussion
+            return None
+    else:
+        if "electric piano" in mp or "rhodes" in mp or "wurlitzer" in mp:
+            code = "epiano"
+        elif "piano" in ic or "piano" in mp:
+            code = "piano_ac"
+        elif "organ" in ic or "organ" in mp:
+            code = "organ"
+        elif "distortion" in mp or "overdriv" in mp:
+            code = "gtr_el_dist"
+        elif "electric guitar" in mp:
+            code = "gtr_el_clean"
+        elif "guitar" in ic or "guitar" in mp:
+            code = "gtr_ac"
+        elif "synth bass" in mp:
+            code = "bass_synth"
+        elif "bass" in ic or "bass" in mp:
+            code = "bass_el"
+        elif "synth lead" in ic or "lead" in mp:
+            code = "synth_lead"
+        elif "synth pad" in ic or "pad" in mp:
+            code = "synth_pad"
+        elif "string" in ic:
+            code = "strings_ens"
+        elif "brass" in ic:
+            code = "brass_ens"
+
+    if code is None or code not in SLAKH_INSTRUMENTS:
+        return None
+    name, caption = SLAKH_INSTRUMENTS[code]
+    return code, name, caption
+
+
+def _parse_yaml_scalar(val: str) -> Any:
+    s = val.strip()
+    if len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+        return s[1:-1]
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none", "~", ""):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def parse_slakh_metadata_yaml(path: Path | str) -> dict[str, dict[str, Any]]:
+    """Parse a Slakh2100 `metadata.yaml` file into `{stem_id: attrs}` (works with or without PyYAML)."""
+    text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    try:
+        import yaml  # type: ignore
+
+        doc = yaml.safe_load(text) or {}
+        if isinstance(doc, dict):
+            raw_stems = doc.get("stems") or doc.get("sources") or {}
+            if isinstance(raw_stems, dict):
+                return {str(k): dict(v) for k, v in raw_stems.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+
+    # Zero-dependency fallback parser for Slakh2100's regular `stems:` / `sources:` indentation layout
+    stems: dict[str, dict[str, Any]] = {}
+    in_stems = False
+    stems_indent = 0
+    cur_stem: str | None = None
+    cur_stem_indent = 0
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_stems:
+            if stripped in ("stems:", "sources:"):
+                in_stems = True
+                stems_indent = indent
+            continue
+        if indent <= stems_indent and stripped.endswith(":"):
+            break
+        if cur_stem is None or indent <= cur_stem_indent:
+            if stripped.endswith(":"):
+                cur_stem = stripped[:-1].strip().strip("'\"")
+                cur_stem_indent = indent
+                stems[cur_stem] = {}
+            continue
+        if ":" in stripped and cur_stem is not None:
+            k, v = stripped.split(":", 1)
+            stems[cur_stem][k.strip()] = _parse_yaml_scalar(v)
+
+    return stems
+
+
+def discover_slakh_stems(
+    slakh_root: Path | str,
+    *,
+    allowed_codes: set[str] | None = None,
+    min_loudness_lufs: float = -45.0,
+    min_dur_sec: float = 10.0,
+) -> list[StemEntry]:
+    """Scan an extracted Slakh2100 directory (`TrackXXXXX/{metadata.yaml,stems/S*.flac,MIDI/S*.mid}`) into StemEntries."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = Path(slakh_root)
+    meta_files = [
+        p
+        for p in sorted(root.rglob("metadata.yaml"))
+        if "omitted" not in {part.lower() for part in p.parts}
+    ]
+
+    def _inspect_track(meta_path: Path) -> list[StemEntry]:
+        track_dir = meta_path.parent
+        track_id = track_dir.name
+        stems_meta = parse_slakh_metadata_yaml(meta_path)
+        found: list[StemEntry] = []
+
+        for stem_key, attrs in sorted(stems_meta.items()):
+            if attrs.get("is_drum") is True:
+                continue
+            if attrs.get("audio_rendered") is False or attrs.get("midi_saved") is False:
+                continue
+            loudness = attrs.get("integrated_loudness")
+            if isinstance(loudness, (int, float)) and float(loudness) < min_loudness_lufs:
+                continue
+
+            prog_raw = attrs.get("program_num")
+            prog_num = int(prog_raw) if isinstance(prog_raw, (int, float)) else None
+            classified = classify_slakh_program(
+                prog_num,
+                inst_class=str(attrs.get("inst_class") or ""),
+                midi_program_name=str(attrs.get("midi_program_name") or ""),
+                is_drum=bool(attrs.get("is_drum", False)),
+            )
+            if classified is None:
+                continue
+            inst_code, inst_name, caption = classified
+            if allowed_codes is not None and inst_code not in allowed_codes:
+                continue
+
+            audio_path = track_dir / "stems" / f"{stem_key}.flac"
+            if not audio_path.is_file():
+                audio_path = track_dir / "stems" / f"{stem_key}.wav"
+            midi_path = track_dir / "MIDI" / f"{stem_key}.mid"
+            if not (audio_path.is_file() and midi_path.is_file()):
+                continue
+
+            try:
+                dur = _probe_wav_duration_sec(audio_path)
+            except Exception:
+                continue
+            if dur < min_dur_sec:
+                continue
+
+            found.append(
+                StemEntry(
+                    stem_id=f"slakh__{track_id}__{stem_key}_{inst_code}",
+                    piece_id=f"slakh_{track_id}",
+                    instrument_code=inst_code,
+                    instrument_name=inst_name,
+                    caption=caption,
+                    audio_path=str(audio_path.resolve()),
+                    notes_path=str(midi_path.resolve()),
+                    duration_sec=dur,
+                )
+            )
+        return found
+
+    entries: list[StemEntry] = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for track_entries in pool.map(_inspect_track, meta_files):
+            entries.extend(track_entries)
+    return entries
+
+
+def build_slakh_balanced_pairs(
+    stems: list[StemEntry],
+    *,
+    window_sec: float = 16.0,
+    hop_sec: float = 12.0,
+    ref_sec: float = 8.0,
+    max_pairs_per_class: int = 320,
+    val_fraction: float = 0.12,
+    min_rms: float = 0.008,
+    min_notes: int = 4,
+    poly_prefer_ratio: float = 0.55,
+    seed: int = 42,
+) -> tuple[list[TrainingPair], list[TrainingPair]]:
+    """Build strictly disjoint, piece-diverse, polyphony-aware Slakh2100 train/val pairs capped per instrument class."""
+    rng = random.Random(seed)
+    raw_train, raw_val = build_disjoint_pairs(
+        stems,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
+        ref_sec=ref_sec,
+        val_fraction=val_fraction,
+        seed=seed,
+        min_rms=min_rms,
+        min_notes=min_notes,
+    )
+
+    # Annotate polyphony stats for each candidate window (cached per notes_path)
+    notes_cache: dict[str, list[GuideNote]] = {}
+
+    def _tag_poly(pairs: list[TrainingPair]) -> None:
+        for p in pairs:
+            notes = notes_cache.get(p.notes_path)
+            if notes is None:
+                notes = load_notes_any(p.notes_path)
+                notes_cache[p.notes_path] = notes
+            poly_frac, max_v = measure_polyphony(notes, p.target_start_sec, p.target_end_sec)
+            p.poly_fraction = round(poly_frac, 3)
+            p.max_voices = max_v
+
+    _tag_poly(raw_train)
+    _tag_poly(raw_val)
+
+    def _cap_per_class(pairs: list[TrainingPair], cap: int) -> list[TrainingPair]:
+        by_cls_piece: dict[str, dict[str, list[TrainingPair]]] = {}
+        for p in pairs:
+            by_cls_piece.setdefault(p.instrument_code, {}).setdefault(p.piece_id, []).append(p)
+
+        kept: list[TrainingPair] = []
+        for cls_code in sorted(by_cls_piece.keys()):
+            piece_map = by_cls_piece[cls_code]
+            # Split into polyphonic (>=2 simultaneous notes >=25% of active time) vs melodic queues per piece
+            poly_queues: dict[str, list[TrainingPair]] = {}
+            mono_queues: dict[str, list[TrainingPair]] = {}
+            for pid, plist in sorted(piece_map.items()):
+                poly_list = [x for x in plist if x.max_voices >= 2 and x.poly_fraction >= 0.25]
+                mono_list = [x for x in plist if not (x.max_voices >= 2 and x.poly_fraction >= 0.25)]
+                rng.shuffle(poly_list)
+                rng.shuffle(mono_list)
+                if poly_list:
+                    poly_queues[pid] = poly_list
+                if mono_list:
+                    mono_queues[pid] = mono_list
+
+            def _drain_round_robin(queues: dict[str, list[TrainingPair]], limit: int) -> list[TrainingPair]:
+                out: list[TrainingPair] = []
+                pids = list(queues.keys())
+                rng.shuffle(pids)
+                while len(out) < limit and pids:
+                    next_pids: list[str] = []
+                    for pid in pids:
+                        q = queues[pid]
+                        if q and len(out) < limit:
+                            out.append(q.pop(0))
+                        if q:
+                            next_pids.append(pid)
+                    pids = next_pids
+                return out
+
+            target_poly = int(round(cap * poly_prefer_ratio))
+            picked_poly = _drain_round_robin(poly_queues, target_poly)
+            picked_mono = _drain_round_robin(mono_queues, cap - len(picked_poly))
+            # If one bucket was short, top up from the other bucket
+            rem = cap - (len(picked_poly) + len(picked_mono))
+            if rem > 0:
+                picked_poly.extend(_drain_round_robin(poly_queues, rem))
+            rem = cap - (len(picked_poly) + len(picked_mono))
+            if rem > 0:
+                picked_mono.extend(_drain_round_robin(mono_queues, rem))
+            kept.extend(picked_poly)
+            kept.extend(picked_mono)
+        return kept
+
+    val_cap = max(16, int(round(max_pairs_per_class * val_fraction)))
+    train_capped = _cap_per_class(raw_train, max_pairs_per_class)
+    val_capped = _cap_per_class(raw_val, val_cap)
+    return train_capped, val_capped
+
+
+def summarize_family_distribution(instrument_codes: list[str]) -> dict[str, dict[str, int]]:
+    """Return `{family: {instrument_code: count}}` summary for logging and balance verification."""
+    dist: dict[str, dict[str, int]] = {}
+    for code in instrument_codes:
+        fam = instrument_family(code)
+        bucket = dist.setdefault(fam, {})
+        bucket[code] = bucket.get(code, 0) + 1
+    return {fam: dict(sorted(subs.items())) for fam, subs in sorted(dist.items())}
+
+
+def build_balanced_epoch_indices(
+    instrument_codes: list[str],
+    *,
+    epoch_size: int | None = None,
+    balance_strength: float = 0.75,
+    seed: int = 42,
+) -> list[int]:
+    """Build a stratified, family- and sub-instrument-balanced index schedule for one training epoch.
+
+    - `balance_strength = 0.0`: uniform random permutation (each item once).
+    - `balance_strength = 1.0`: exact equal quota per family, and equal quota per instrument inside each family.
+    - `balance_strength = 0.75` (default): strong temperature-smoothed balancing that prevents large datasets
+      (e.g. Slakh piano/bass) from drowning out rare families (vocals, brass, woodwinds, synths, electric guitar)
+      while preserving diversity and guaranteeing full shuffled coverage before repeating any item.
+    """
+    n_total = len(instrument_codes)
+    if n_total == 0:
+        return []
+    target_n = int(epoch_size) if (epoch_size is not None and epoch_size > 0) else n_total
+    rng = random.Random(seed)
+
+    if balance_strength <= 0.0:
+        idx = list(range(n_total))
+        rng.shuffle(idx)
+        if target_n <= n_total:
+            return idx[:target_n]
+        out: list[int] = []
+        while len(out) < target_n:
+            chunk = list(range(n_total))
+            rng.shuffle(chunk)
+            out.extend(chunk[: target_n - len(out)])
+        return out
+
+    alpha = max(0.0, min(1.0, float(balance_strength)))
+    # Group sample indices by family -> sub-instrument
+    fam_sub_indices: dict[str, dict[str, list[int]]] = {}
+    for i, code in enumerate(instrument_codes):
+        fam = instrument_family(code)
+        fam_sub_indices.setdefault(fam, {}).setdefault(code, []).append(i)
+
+    # Hierarchical target probability: P(fam) proportional to N_fam^(1 - alpha); within fam, P(sub|fam) ~ N_sub^(1 - alpha)
+    fam_weights: dict[str, float] = {}
+    for fam, subs in fam_sub_indices.items():
+        n_fam = sum(len(v) for v in subs.values())
+        fam_weights[fam] = float(n_fam) ** (1.0 - alpha)
+    fam_w_sum = sum(fam_weights.values()) or 1.0
+
+    bucket_weights: list[tuple[str, str, float, list[int]]] = []
+    for fam, subs in sorted(fam_sub_indices.items()):
+        p_fam = fam_weights[fam] / fam_w_sum
+        sub_ws = {sub: float(len(idxs)) ** (1.0 - alpha) for sub, idxs in subs.items()}
+        sub_w_sum = sum(sub_ws.values()) or 1.0
+        for sub, idxs in sorted(subs.items()):
+            p_bucket = p_fam * (sub_ws[sub] / sub_w_sum)
+            bucket_weights.append((fam, sub, p_bucket, idxs))
+
+    # Largest-remainder integer allocation so quotas sum to exact target_n
+    raw_quotas = [p * target_n for _, _, p, _ in bucket_weights]
+    quotas = [int(math.floor(q)) for q in raw_quotas]
+    remainder = target_n - sum(quotas)
+    frac_order = sorted(range(len(bucket_weights)), key=lambda j: raw_quotas[j] - quotas[j], reverse=True)
+    for j in frac_order[:remainder]:
+        quotas[j] += 1
+
+    # Low-variance stratified draw: full shuffled passes first, then partial shuffled pass
+    selected: list[int] = []
+    for (_, _, _, idxs), quota in zip(bucket_weights, quotas):
+        if quota <= 0 or not idxs:
+            continue
+        full_passes = quota // len(idxs)
+        rem_items = quota % len(idxs)
+        for _ in range(full_passes):
+            pool = list(idxs)
+            rng.shuffle(pool)
+            selected.extend(pool)
+        if rem_items > 0:
+            pool = list(idxs)
+            rng.shuffle(pool)
+            selected.extend(pool[:rem_items])
+
+    rng.shuffle(selected)
+    return selected
+
+
+def _read_audio_slice(
+    path: Path | str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    target_sr: int = 48000,
+) -> np.ndarray:
+    """Fast seek-and-slice audio reader (avoids decoding full 4-minute Slakh FLACs for 16s windows)."""
+    try:
+        import soundfile as sf  # type: ignore
+        from daw_core.store import _ensure_stereo_f32, _resample_linear
+
+        with sf.SoundFile(str(path)) as fh:
+            sr = int(fh.samplerate)
+            i0 = max(0, int(round(start_sec * sr)))
+            i1 = min(len(fh), int(round(end_sec * sr)))
+            if i1 <= i0:
+                return np.zeros((0, 2), dtype=np.float32)
+            fh.seek(i0)
+            data = fh.read(i1 - i0, dtype="float32", always_2d=True)
+        audio = _ensure_stereo_f32(data)
+        if sr != target_sr:
+            audio = _resample_linear(audio, sr, target_sr)
+        return audio
+    except Exception:
+        full, _ = read_audio_file(Path(path), target_sr=target_sr)
+        i0 = max(0, int(round(start_sec * target_sr)))
+        i1 = min(len(full), int(round(end_sec * target_sr)))
+        return full[i0:i1]
+
+
 def render_pair_audio(
     pair: TrainingPair,
     *,
     sample_rate: int = 48000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Materialize `(target_solo_audio, guide_audio, ref_audio_or_none)` arrays at `sample_rate`."""
-    full_target, _ = read_audio_file(pair.target_audio_path, target_sr=sample_rate)
-    i0 = int(round(pair.target_start_sec * sample_rate))
-    i1 = int(round(pair.target_end_sec * sample_rate))
-    target_seg = full_target[i0:i1]
+    target_seg = _read_audio_slice(
+        pair.target_audio_path,
+        pair.target_start_sec,
+        pair.target_end_sec,
+        target_sr=sample_rate,
+    )
     dur_sec = float(len(target_seg)) / float(sample_rate)
 
     if pair.guide_mode == "f0":
@@ -689,12 +1243,13 @@ def render_pair_audio(
     guide_seg = guide_seg[:n_len]
 
     ref_seg: np.ndarray | None = None
-    if pair.ref_audio_path:
-        full_ref, _ = read_audio_file(pair.ref_audio_path, target_sr=sample_rate)
-        r0 = int(round(pair.ref_start_sec * sample_rate))
-        r1 = int(round(pair.ref_end_sec * sample_rate))
-        if r1 > r0:
-            ref_seg = full_ref[r0:r1]
+    if pair.ref_audio_path and pair.ref_end_sec > pair.ref_start_sec:
+        ref_seg = _read_audio_slice(
+            pair.ref_audio_path,
+            pair.ref_start_sec,
+            pair.ref_end_sec,
+            target_sr=sample_rate,
+        )
 
     return target_seg, guide_seg, ref_seg
 

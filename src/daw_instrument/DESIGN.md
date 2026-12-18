@@ -149,5 +149,41 @@ Kaikki lähteet muunnetaan täsmälleen samaan `(Guide Audio, Disjoint Timbre Re
 1. `src/daw_instrument/guide_synth.py` + yksikkötestit (deterministisyys, tarkka pituus, F0-tarkkuus).
 2. `src/daw_instrument/dataset.py` (URMP-lataus, disjoint reference -paritus, `.pt`-esilaskenta ACE-Step 1.5 -muotoon).
 3. `src/daw_instrument/modal_train.py` (Modal Volume + esilaskenta + LoRA-treeni + automaattiset korvatestinäytteet).
-4. **Vaiheen 0 ajo Modalissa & paikallinen korvatesti Arcilla** (`eval.py`).
-5. Jos Go → Vaihe 1 (Slakh2100 + GuitarSet + lauludata + suomi-ankkuri → Modal-treeni → `SuperInstrumentAdapter` + `daw-web`).
+4. **Vaiheen 0 ajo Modalissa & paikallinen korvatesti Arcilla** (`eval.py`). ✅
+5. Jos Go → Vaihe 1 (GTSinger + GuitarSet + URMP → `loras/stage1_super` → `SuperInstrumentAdapter` + `daw-web`). ✅
+
+---
+
+## 8. Vaihe 2 — Bändi-, kosketin-, basso- ja synasoittimet + Polyfonia (`stage2_super`)
+
+**Tavoite:** Laajentaa Vaihe 1:n orkesteri + laulu + akustinen kitara -super-instrumentti kattamaan täysi bändi- ja elektroninen soitinpaletti sekä moniääniset soinnut (polyfonia) säilyttäen Vaihe 1:n huipputarkkuuden (viulu 98.7 %, akustinen kitara 98.7 %, zero-shot suomi-laulu 70.9 %).
+
+### 8.1 Data ja esikäsittely (Slakh2100-redux)
+- **Lähde:** Virallinen `slakh2100_flac_redux.tar.gz` (Zenodo `4599666`), striimattuna suoraan Modal Volumelle (`setup_stage2`), ohittaen `omitted/`, `mix.flac`, `all_src.mid` ja rumputrackit (`is_drum: true`).
+- **Soitinluokat (`SLAKH_INSTRUMENTS`):** `piano_ac`, `epiano` (Rhodes/Wurlitzer), `organ` (Hammond), `gtr_ac`, `gtr_el_clean`, `gtr_el_dist`, `bass_el`, `bass_synth`, `synth_lead`, `synth_pad`, `strings_ens`, `brass_ens`.
+- **CC 64 Sustain-pedaali:** `parse_midi_file` käsittelee sustain-pedaalin (`CC 64 >= 64`), jotta pianon ja sähköpianon soivat soinnut vastaavat tarkasti FLAC-kohdeäänen sointia.
+- **Polyfonia-tietoinen ikkunavalinta (`build_slakh_balanced_pairs`):** Jokaisesta ikkunasta mitataan moniäänisyys (`measure_polyphony`) ja säilytetään ~55 % sointu-/polyfonisia ikkunoita sekä ~45 % melodisia/arpeggio-ikkunoita, kappaletasolla hajautettuna (`max_pairs_per_class=320`).
+- **Sharded tensor cache (`cache_manifest.json`):** Stage 2 linkittää suoraan olemassa olevan 10.9 Gt `tensors/stage1_super/packed_cache.pt` -tiedoston ja laskee vain uudet Slakh2100-tensorit (`slakh_packed_cache.pt`).
+
+### 8.2 Tasapainotettu näytteenotto & koulutus
+- **Hierarkkinen perhetasapainotus (`build_balanced_epoch_indices`, `balance_strength=0.75`):** Tasapainottaa jokaisessa epokissa ensin soitinperheet (`strings_solo`, `strings_ens`, `woodwinds`, `brass`, `vocals`, `guitar_ac`, `guitar_el`, `bass`, `keys`, `synth`) ja perheen sisällä alisoittimet (esim. `gtr_el_dist` vs `gtr_el_clean`, `organ` vs `piano_ac`, `bass_synth` vs `bass_el`) matalavarianssisella stratifioidulla kierrolla.
+- **LoRA-kapasiteetti:** `r=48`, `alpha=96` (~128 Mt, `q_proj/k_proj/v_proj/o_proj`), `epoch_samples=4800`, 20 epokkia A100-40GB:lla.
+- **Moniääninen + yksiääninen arviointi:** Automaattiset korvatestit 5 epokin välein:
+  - Yksiääniset + basso (`within_1_semitone` + `chroma_cosine`): `vn`, `voc_fi`, `gtr_el_dist`, `bass_el` (`fmin=35 Hz`), `synth_lead`.
+  - Polyfoniset 4-ääniset soinnut (`measure_chroma_fidelity`): `piano_ac_poly`, `epiano_poly`, `synth_pad_poly`.
+
+### 8.3 Ajo-ohje (Modal)
+```bash
+# 1. Striimaa ~240 puhdasta Slakh2100-kappaletta Modal Volumelle (CPU-only)
+.venv/bin/modal run src/daw_instrument/modal_train.py --stage setup_stage2
+
+# 2. Esilaske Slakh2100-tensorit (A100-40GB, linkittää Stage 1 -cachen suoraan)
+.venv/bin/modal run src/daw_instrument/modal_train.py --stage preprocess_stage2
+
+# 3. Kouluta tasapainotettu Stage 2 LoRA (r=48, a=96, 20 epokkia, 4800 näytettä/epokki)
+.venv/bin/modal run src/daw_instrument/modal_train.py --stage train --run-name stage2_super --rank 48 --alpha 96 --epochs 20 --epoch-samples 4800
+
+# 4. Lataa LoRA ja korvatestinäytteet paikalliselle Intel Arc XPU:lle
+.venv/bin/modal volume get daw-instrument-vol runs/stage2_super/final/adapter ./loras/stage2_super
+.venv/bin/modal volume get daw-instrument-vol runs/stage2_super/eval_audio ./loras/stage2_eval_audio
+```

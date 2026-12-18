@@ -8,6 +8,7 @@ SUPER_INSTRUMENT_INSTRUCTION = (
 from .guide_synth import (  # noqa: E402
     GuideNote,
     extract_f0_rms,
+    measure_polyphony,
     notes_from_daw_events,
     parse_midi_file,
     render_f0_rms_to_guide,
@@ -19,6 +20,7 @@ __all__ = [
     "SUPER_INSTRUMENT_INSTRUCTION",
     "GuideNote",
     "extract_f0_rms",
+    "measure_polyphony",
     "notes_from_daw_events",
     "parse_midi_file",
     "render_f0_rms_to_guide",

@@ -59,6 +59,7 @@ image = (
         "PyWavelets",
         "vector-quantize-pytorch",
         "pydantic",
+        "pyyaml",
         "tqdm",
     )
     .run_commands(
@@ -374,6 +375,408 @@ def setup_stage1(max_wavs_per_singer: int = 160, skip_guitarset: bool = False) -
         "gtsinger_wavs": len(existing_gts),
         "guitarset_wavs": len(gset_wavs),
         "guitarset_jams": len(existing_gset),
+    }
+
+
+SLAKH_ZENODO_URL = "https://zenodo.org/records/4599666/files/slakh2100_flac_redux.tar.gz?download=1"
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    cpu=4,
+    memory=8192,
+    timeout=3600,
+)
+def setup_stage2(
+    max_tracks: int = 240,
+    slakh_url: str = SLAKH_ZENODO_URL,
+) -> dict[str, Any]:
+    """Stream-download a curated, drum-free subset of Slakh2100-redux (stems + MIDI + metadata) onto Modal Volume."""
+    from daw_instrument.dataset import classify_slakh_program, discover_slakh_stems, parse_slakh_metadata_yaml
+
+    slakh_dir = Path(VOL_MOUNT) / "slakh2100"
+    slakh_dir.mkdir(parents=True, exist_ok=True)
+    existing_metas = [p for p in slakh_dir.rglob("metadata.yaml") if "omitted" not in {x.lower() for x in p.parts}]
+    if len(existing_metas) >= max_tracks:
+        stems = discover_slakh_stems(slakh_dir)
+        by_cls: dict[str, int] = {}
+        for s in stems:
+            by_cls[s.instrument_code] = by_cls.get(s.instrument_code, 0) + 1
+        print(
+            f"[setup_stage2] Slakh2100 already present ({len(existing_metas)} tracks, {len(stems)} melodic stems), skipping download.",
+            flush=True,
+        )
+        return {"tracks": len(existing_metas), "melodic_stems": len(stems), "by_class": dict(sorted(by_cls.items()))}
+
+    def _prune_track_dir(track_dir: Path) -> int:
+        """Delete drum/SFX/unmatched stems immediately so the Volume stores only clean melodic Slakh stems."""
+        meta_p = track_dir / "metadata.yaml"
+        if not meta_p.is_file():
+            return 0
+        stems_meta = parse_slakh_metadata_yaml(meta_p)
+        keep_ids: set[str] = set()
+        for sid, attrs in stems_meta.items():
+            if attrs.get("is_drum") is True:
+                continue
+            if attrs.get("audio_rendered") is False or attrs.get("midi_saved") is False:
+                continue
+            prog_raw = attrs.get("program_num")
+            prog_num = int(prog_raw) if isinstance(prog_raw, (int, float)) else None
+            if (
+                classify_slakh_program(
+                    prog_num,
+                    inst_class=str(attrs.get("inst_class") or ""),
+                    midi_program_name=str(attrs.get("midi_program_name") or ""),
+                    is_drum=bool(attrs.get("is_drum", False)),
+                )
+                is not None
+            ):
+                keep_ids.add(sid)
+
+        kept = 0
+        stems_sub = track_dir / "stems"
+        midi_sub = track_dir / "MIDI"
+        if stems_sub.is_dir():
+            for flac_p in list(stems_sub.glob("*.flac")):
+                sid = flac_p.stem
+                mid_p = midi_sub / f"{sid}.mid"
+                if sid not in keep_ids or not mid_p.is_file():
+                    flac_p.unlink(missing_ok=True)
+                else:
+                    kept += 1
+        if midi_sub.is_dir():
+            for mid_p in list(midi_sub.glob("*.mid")):
+                sid = mid_p.stem
+                flac_p = stems_sub / f"{sid}.flac"
+                if sid not in keep_ids or not flac_p.is_file():
+                    mid_p.unlink(missing_ok=True)
+        return kept
+
+    print(f"[setup_stage2] Streaming up to {max_tracks} clean tracks from {slakh_url}...", flush=True)
+    req = urllib.request.Request(slakh_url, headers={"User-Agent": "daw-instrument/0.3"})
+    completed_tracks: set[str] = {p.parent.name for p in existing_metas}
+    current_track_dir: Path | None = None
+    current_track_name: str | None = None
+    extracted_files = 0
+    t0 = time.perf_counter()
+
+    with urllib.request.urlopen(req, timeout=3600) as resp:
+        with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                parts = [p for p in Path(member.name).parts if p not in ("", ".", "..")]
+                if any(p.lower() == "omitted" for p in parts):
+                    continue
+                # Find TrackXXXXX component
+                track_idx = next((i for i, p in enumerate(parts) if p.startswith("Track")), -1)
+                if track_idx < 0 or track_idx + 1 >= len(parts):
+                    continue
+                track_name = parts[track_idx]
+                rel_in_track = parts[track_idx + 1 :]
+                base = rel_in_track[-1]
+
+                # Skip full mixes and combined MIDI to save massive bandwidth/storage
+                if base in ("mix.flac", "all_src.mid") or base.startswith("."):
+                    continue
+                keep = (
+                    (len(rel_in_track) == 1 and base == "metadata.yaml")
+                    or (len(rel_in_track) == 2 and rel_in_track[0] == "stems" and base.endswith(".flac"))
+                    or (len(rel_in_track) == 2 and rel_in_track[0] == "MIDI" and base.endswith(".mid"))
+                )
+                if not keep:
+                    continue
+
+                # When stream moves to a new track, finalize/prune the previous track
+                if current_track_name is not None and track_name != current_track_name and current_track_dir is not None:
+                    kept_cnt = _prune_track_dir(current_track_dir)
+                    if kept_cnt > 0:
+                        completed_tracks.add(current_track_name)
+                    if len(completed_tracks) % 25 == 0 and len(completed_tracks) > 0:
+                        print(
+                            f"[setup_stage2] {len(completed_tracks)}/{max_tracks} tracks ready "
+                            f"({extracted_files} files, {time.perf_counter()-t0:.0f}s)...",
+                            flush=True,
+                        )
+                        vol.commit()
+                    if len(completed_tracks) >= max_tracks:
+                        break
+
+                split_folder = parts[track_idx - 1] if track_idx >= 1 and parts[track_idx - 1] in ("train", "validation", "test") else "train"
+                track_dir = slakh_dir / split_folder / track_name
+                current_track_name = track_name
+                current_track_dir = track_dir
+
+                if track_name in completed_tracks:
+                    continue
+
+                out_path = track_dir.joinpath(*rel_in_track)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is not None:
+                    with out_path.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, length=262144)
+                    extracted_files += 1
+
+    if current_track_dir is not None and current_track_name is not None and len(completed_tracks) < max_tracks:
+        if _prune_track_dir(current_track_dir) > 0:
+            completed_tracks.add(current_track_name)
+
+    vol.commit()
+    stems = discover_slakh_stems(slakh_dir)
+    by_cls: dict[str, int] = {}
+    for s in stems:
+        by_cls[s.instrument_code] = by_cls.get(s.instrument_code, 0) + 1
+    print(
+        f"[setup_stage2] DONE in {time.perf_counter()-t0:.1f}s! "
+        f"{len(completed_tracks)} tracks, {len(stems)} melodic stems: {dict(sorted(by_cls.items()))}",
+        flush=True,
+    )
+    return {"tracks": len(completed_tracks), "melodic_stems": len(stems), "by_class": dict(sorted(by_cls.items()))}
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=7200,
+)
+def preprocess_stage2(
+    run_name: str = "stage2_super",
+    max_pairs_per_class: int = 320,
+    poly_prefer_ratio: float = 0.55,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Precompute Stage 2 Slakh2100 tensors and link them via cache_manifest.json with cached Stage 1 tensors."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.training.dataset_builder_modules.preprocess_context import build_context_latents
+    from acestep.training.dataset_builder_modules.preprocess_encoder import run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_lyrics import encode_lyrics
+    from acestep.training.dataset_builder_modules.preprocess_text import encode_text
+    from daw_instrument.dataset import (
+        build_slakh_balanced_pairs,
+        discover_slakh_stems,
+        load_pairs_jsonl,
+        render_pair_audio,
+        save_pairs_jsonl,
+        summarize_family_distribution,
+    )
+
+    out_root = Path(VOL_MOUNT) / "tensors" / run_name
+    train_dir = out_root / "train"
+    val_dir = out_root / "val"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    val_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Discover & pair Slakh2100 stems (band/electronic instruments + rich polyphonic chords)
+    slakh_dir = Path(VOL_MOUNT) / "slakh2100"
+    stems = discover_slakh_stems(slakh_dir) if slakh_dir.is_dir() else []
+    if not stems:
+        raise RuntimeError(f"No Slakh2100 stems found in {slakh_dir}. Run --stage setup_stage2 first.")
+    print(f"[preprocess_stage2] Discovered {len(stems)} Slakh2100 melodic stems.", flush=True)
+
+    slakh_tr, slakh_va = build_slakh_balanced_pairs(
+        stems,
+        window_sec=16.0,
+        hop_sec=12.0,
+        ref_sec=8.0,
+        max_pairs_per_class=max_pairs_per_class,
+        val_fraction=0.12,
+        poly_prefer_ratio=poly_prefer_ratio,
+        seed=seed,
+    )
+    poly_tr = sum(1 for p in slakh_tr if p.max_voices >= 2 and p.poly_fraction >= 0.25)
+    print(
+        f"[preprocess_stage2] Selected Slakh2100: {len(slakh_tr)} train ({poly_tr} polyphonic, "
+        f"{100.0 * poly_tr / max(1, len(slakh_tr)):.1f}%) + {len(slakh_va)} val pairs.",
+        flush=True,
+    )
+    print(
+        f"[preprocess_stage2] Slakh train distribution: {summarize_family_distribution([p.instrument_code for p in slakh_tr])}",
+        flush=True,
+    )
+
+    # Combine JSONL metadata with Stage 1 (for eval reference extraction & full auditability)
+    s1_root = Path(VOL_MOUNT) / "tensors" / "stage1_super"
+    s1_tr_pairs = load_pairs_jsonl(s1_root / "pairs_train.jsonl") if (s1_root / "pairs_train.jsonl").is_file() else []
+    s1_va_pairs = load_pairs_jsonl(s1_root / "pairs_val.jsonl") if (s1_root / "pairs_val.jsonl").is_file() else []
+    save_pairs_jsonl(s1_tr_pairs + slakh_tr, out_root / "pairs_train.jsonl")
+    save_pairs_jsonl(s1_va_pairs + slakh_va, out_root / "pairs_val.jsonl")
+
+    # Symlink /vol/checkpoints into ACESTEP_ROOT/checkpoints
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path="acestep-v15-base",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step init failed: {msg}")
+
+    device = dit.device
+    dtype = dit.dtype
+    model = dit.model
+    vae = dit.vae
+    text_encoder = dit.text_encoder
+    text_tokenizer = dit.text_tokenizer
+    silence_latent = dit.silence_latent.to(device=device, dtype=dtype)
+
+    def _vae_encode_stereo(arr_f32: np.ndarray) -> torch.Tensor:
+        wav = torch.from_numpy(arr_f32.T).unsqueeze(0).to(device=device, dtype=vae.dtype)
+        with torch.no_grad():
+            lat = dit.tiled_encode(wav, offload_latent_to_cpu=False)
+        if lat.shape[1] == 64 and lat.shape[2] != 64:
+            lat = lat.transpose(1, 2)
+        return lat.to(device=device, dtype=dtype)
+
+    def _format_prompt(instruction: str, caption: str, dur_sec: float) -> str:
+        return (
+            f"# Instruction\n{instruction}\n\n"
+            f"# Caption\n{caption}\n\n"
+            f"# Metas\n- duration: {int(round(dur_sec))} seconds\n<|endoftext|>"
+        )
+
+    def _encode_split(pairs: list[Any], split_dir: Path, label: str) -> list[dict[str, Any]]:
+        tensors: list[dict[str, Any]] = []
+        t_start = time.perf_counter()
+
+        def _prep_audio(pair: Any) -> tuple[Any, Path, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+            out_pt = split_dir / f"{pair.pair_id}.pt"
+            if out_pt.is_file():
+                return pair, out_pt, None, None, None
+            t_arr, g_arr, r_arr = render_pair_audio(pair, sample_rate=48000)
+            return pair, out_pt, t_arr, g_arr, r_arr
+
+        chunk_size = 32
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for c0 in range(0, len(pairs), chunk_size):
+                chunk = pairs[c0 : c0 + chunk_size]
+                for pair, out_pt, target_arr, guide_arr, ref_arr in pool.map(_prep_audio, chunk):
+                    done_count += 1
+                    if target_arr is None:
+                        tensors.append(torch.load(out_pt, map_location="cpu", weights_only=False))
+                        continue
+
+                    dur_sec = len(target_arr) / 48000.0
+                    if dur_sec < 2.0 or float(np.sqrt(np.mean(target_arr * target_arr))) < 0.004:
+                        continue
+
+                    target_lat = _vae_encode_stereo(target_arr)
+                    guide_lat = _vae_encode_stereo(guide_arr)
+                    T = min(target_lat.shape[1], guide_lat.shape[1])
+                    target_lat = target_lat[:, :T, :]
+                    guide_lat = guide_lat[:, :T, :]
+
+                    ref_lat = None
+                    ref_order = None
+                    if ref_arr is not None and len(ref_arr) >= 48000:
+                        ref_lat = _vae_encode_stereo(ref_arr)
+                        ref_order = torch.zeros(1, device=device, dtype=torch.long)
+
+                    text_prompt = _format_prompt(pair.instruction, pair.caption, dur_sec)
+                    lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+                    with torch.no_grad():
+                        text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                        lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                        enc_hs, enc_mask = run_encoder(
+                            model,
+                            text_hidden_states=text_hs,
+                            text_attention_mask=text_mask,
+                            lyric_hidden_states=lyr_hs,
+                            lyric_attention_mask=lyr_mask,
+                            device=device,
+                            dtype=dtype,
+                            refer_audio_hidden_states_packed=ref_lat,
+                            refer_audio_order_mask=ref_order,
+                        )
+                        ctx_lat = build_context_latents(
+                            silence_latent,
+                            T,
+                            device,
+                            dtype,
+                            src_latents=guide_lat,
+                        )
+
+                    item = {
+                        "pair_id": pair.pair_id,
+                        "instrument_code": pair.instrument_code,
+                        "modality": pair.modality,
+                        "guide_mode": getattr(pair, "guide_mode", "midi"),
+                        "poly_fraction": float(getattr(pair, "poly_fraction", 0.0)),
+                        "max_voices": int(getattr(pair, "max_voices", 1)),
+                        "target_latents": target_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "attention_mask": torch.ones(T, dtype=torch.bool),
+                        "encoder_hidden_states": enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
+                        "encoder_attention_mask": enc_mask.squeeze(0).cpu(),
+                    }
+                    torch.save(item, out_pt)
+                    tensors.append(item)
+                    if done_count % 50 == 0 or done_count == len(pairs):
+                        dt = time.perf_counter() - t_start
+                        print(f"[preprocess_stage2:{label}] {done_count}/{len(pairs)} ({dt:.1f}s)", flush=True)
+                    if done_count % 400 == 0:
+                        vol.commit()
+        return tensors
+
+    slakh_tr_tensors = _encode_split(slakh_tr, train_dir, "train")
+    slakh_va_tensors = _encode_split(slakh_va, val_dir, "val")
+
+    slakh_shard = out_root / "slakh_packed_cache.pt"
+    print(
+        f"[preprocess_stage2] Saving Slakh shard -> {slakh_shard} (train={len(slakh_tr_tensors)}, val={len(slakh_va_tensors)})...",
+        flush=True,
+    )
+    torch.save({"train": slakh_tr_tensors, "val": slakh_va_tensors}, slakh_shard)
+
+    # Link Stage 1 shard + new Slakh shard in cache_manifest.json (avoids duplicating 10.9 GB Stage 1 cache!)
+    shards: list[str] = []
+    s1_packed = s1_root / "packed_cache.pt"
+    if s1_packed.is_file():
+        shards.append(str(s1_packed))
+    else:
+        print("[preprocess_stage2] WARNING: Stage 1 packed_cache.pt not found; Stage 2 will train on Slakh only.", flush=True)
+    shards.append(str(slakh_shard))
+
+    manifest_path = out_root / "cache_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "run_name": run_name,
+                "shards": shards,
+                "slakh_train": len(slakh_tr_tensors),
+                "slakh_val": len(slakh_va_tensors),
+                "slakh_poly_train": poly_tr,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    vol.commit()
+    return {
+        "run_name": run_name,
+        "shards": shards,
+        "slakh_train": len(slakh_tr_tensors),
+        "slakh_val": len(slakh_va_tensors),
+        "slakh_poly_train": poly_tr,
+        "cache_manifest": str(manifest_path),
     }
 
 
@@ -823,36 +1226,91 @@ def _build_stage0_eval_melody() -> list[Any]:
     return [GuideNote(s, e, p, v) for s, e, p, v in seq]
 
 
+def _build_stage2_poly_eval_chords() -> list[Any]:
+    """Unseen 8-bar (16.0s @ 120 BPM) 4-voice Dm->Bb->C->Am->Gm->Dm->A7->Dm chord progression (block + arpeggio)."""
+    from daw_instrument.guide_synth import GuideNote
+
+    # Each bar = 2.0s @ 120 BPM
+    chords = [
+        (0.0, 1.9, [50, 57, 62, 65]),   # Dm
+        (2.0, 3.9, [46, 53, 58, 62]),   # Bb
+        (4.0, 5.9, [48, 55, 60, 64]),   # C
+        (6.0, 7.9, [45, 52, 57, 60]),   # Am
+        (8.0, 9.9, [43, 50, 55, 58]),   # Gm
+        (10.0, 11.9, [50, 57, 62, 65]), # Dm
+        (12.0, 13.9, [45, 52, 57, 61]), # A7
+        (14.0, 15.8, [50, 57, 62, 65]), # Dm
+    ]
+    out: list[Any] = []
+    for idx, (t0, t1, pitches) in enumerate(chords):
+        # Alternate crisp block chords (even bars) and gently rolled arpeggiated chords (odd bars)
+        stagger = 0.0 if (idx % 2 == 0) else 0.12
+        for v_i, p in enumerate(pitches):
+            s0 = t0 + v_i * stagger
+            out.append(GuideNote(s0, t1, p, 0.78 if v_i == 0 else 0.72))
+    return out
+
+
+def _build_stage2_bass_eval_line() -> list[Any]:
+    """Unseen 8-bar (16.0s @ 120 BPM) D-minor bassline in authentic electric/synth bass register (E1..F3)."""
+    from daw_instrument.guide_synth import GuideNote
+
+    seq = [
+        (0.0, 0.9, 38, 0.88), (1.0, 1.45, 38, 0.78), (1.5, 1.95, 45, 0.82),
+        (2.0, 2.9, 46, 0.86), (3.0, 3.45, 46, 0.76), (3.5, 3.95, 41, 0.80),
+        (4.0, 4.9, 48, 0.86), (5.0, 5.45, 48, 0.78), (5.5, 5.95, 43, 0.80),
+        (6.0, 7.8, 45, 0.85),
+        (8.0, 8.9, 43, 0.88), (9.0, 9.45, 43, 0.78), (9.5, 9.95, 50, 0.82),
+        (10.0, 10.9, 38, 0.86), (11.0, 11.45, 45, 0.80), (11.5, 11.95, 50, 0.82),
+        (12.0, 12.9, 45, 0.88), (13.0, 13.45, 49, 0.82), (13.5, 13.95, 52, 0.84),
+        (14.0, 15.8, 38, 0.86),
+    ]
+    return [GuideNote(s, e, p, v) for s, e, p, v in seq]
+
+
 def _render_eval_grid(
     dit: Any,
     eval_dir: Path,
     epoch_tag: str,
     val_refs: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Render the same unseen 16s melody across target instruments & vocals and compute F0 pitch fidelity."""
-    import numpy as np
+    """Render unseen monophonic, bass, and polyphonic eval guides across target instruments & vocals."""
     import soundfile as sf
     from acestep.inference import GenerationConfig, GenerationParams, generate_music
     from daw_instrument import SUPER_INSTRUMENT_INSTRUCTION
-    from daw_instrument.guide_synth import extract_f0_rms, render_notes_to_guide
+    from daw_instrument.eval import measure_chroma_fidelity, measure_pitch_fidelity
+    from daw_instrument.guide_synth import render_notes_to_guide
 
     eval_dir.mkdir(parents=True, exist_ok=True)
-    guide_wav = eval_dir / "eval_melody_guide.wav"
-    notes = _build_stage0_eval_melody()
-    guide_audio = render_notes_to_guide(notes, 16.0, sample_rate=48000)
-    if not guide_wav.is_file():
-        sf.write(guide_wav, guide_audio, 48000, subtype="PCM_24")
+    guides: dict[str, tuple[Path, Any]] = {}
+    guide_builders = {
+        "melody": ("eval_melody_guide.wav", _build_stage0_eval_melody, "A minor"),
+        "poly_chords": ("eval_poly_chords_guide.wav", _build_stage2_poly_eval_chords, "D minor"),
+        "bass": ("eval_bass_guide.wav", _build_stage2_bass_eval_line, "D minor"),
+    }
+    needed_kinds = {str(spec.get("guide_kind", "melody")) for spec in val_refs.values()}
+    for kind in needed_kinds:
+        fname, builder, _ks = guide_builders.get(kind, guide_builders["melody"])
+        gwav = eval_dir / fname
+        gaudio = render_notes_to_guide(builder(), 16.0, sample_rate=48000)
+        if not gwav.is_file():
+            sf.write(gwav, gaudio, 48000, subtype="PCM_24")
+        guides[kind] = (gwav, gaudio)
 
-    f0_guide, _ = extract_f0_rms(guide_audio, 48000)
     metrics: dict[str, Any] = {}
 
     for inst_code, spec in val_refs.items():
+        guide_kind = str(spec.get("guide_kind", "melody"))
+        guide_wav, guide_audio = guides[guide_kind]
+        keyscale = guide_builders.get(guide_kind, guide_builders["melody"])[2]
+
         ref_wav_path = spec.get("ref_wav")
         caption = str(spec["caption"])
         lyrics = str(spec.get("lyrics", "[Instrumental]"))
         vocal_language = str(spec.get("vocal_language", "unknown"))
         instrumental = bool(spec.get("instrumental", lyrics.strip().lower() == "[instrumental]"))
         cfg_scale = float(spec.get("guidance_scale", 2.0))
+        eval_mode = str(spec.get("eval_mode", "poly" if guide_kind == "poly_chords" else ("bass" if guide_kind == "bass" else "mono")))
 
         params = GenerationParams(
             task_type="lego",
@@ -866,7 +1324,7 @@ def _render_eval_grid(
             instrumental=instrumental,
             vocal_language=vocal_language,
             bpm=120,
-            keyscale="A minor",
+            keyscale=keyscale,
             timesignature="4",
             duration=16.0,
             inference_steps=40,
@@ -882,26 +1340,22 @@ def _render_eval_grid(
             out_flac = eval_dir / f"{epoch_tag}_{inst_code}.flac"
             shutil.copyfile(res.audios[0]["path"], out_flac)
             gen_arr, _ = sf.read(out_flac, always_2d=True, dtype="float32")
-            f0_gen, _ = extract_f0_rms(gen_arr, 48000)
-            n = min(len(f0_guide), len(f0_gen))
-            both_voiced = (f0_guide[:n] > 40.0) & (f0_gen[:n] > 40.0)
-            if int(np.sum(both_voiced)) >= 10:
-                raw_cents = 1200.0 * np.log2(f0_gen[:n][both_voiced] / f0_guide[:n][both_voiced])
-                cents_err = np.abs(raw_cents)
-                oct_err = np.abs(((raw_cents + 600.0) % 1200.0) - 600.0)
-                within_semi = float(np.mean(cents_err < 100.0))
-                oct_fold = float(np.mean(oct_err < 100.0))
-                med_cents = float(np.median(cents_err))
-            else:
-                within_semi, oct_fold, med_cents = 0.0, 0.0, 999.0
-            metrics[inst_code] = {
+            chroma = measure_chroma_fidelity(guide_audio, gen_arr, 48000)
+            entry: dict[str, Any] = {
                 "file": out_flac.name,
                 "cfg": cfg_scale,
-                "within_1_semitone": round(within_semi, 3),
-                "oct_fold": round(oct_fold, 3),
-                "median_cents_err": round(med_cents, 1),
+                "eval_mode": eval_mode,
+                "chroma_cosine": round(chroma["chroma_cosine"], 3),
+                "top_pc_match": round(chroma["top_pc_in_guide_top4"], 3),
             }
-            print(f"[eval:{epoch_tag}] {inst_code}: {metrics[inst_code]}", flush=True)
+            if eval_mode in ("mono", "bass"):
+                fmin = 35.0 if eval_mode == "bass" else 65.0
+                pf = measure_pitch_fidelity(guide_audio, gen_arr, 48000, fmin=fmin)
+                entry["within_1_semitone"] = round(pf["within_1_semitone"], 3)
+                entry["oct_fold"] = round(pf["within_1_semitone_octave_folded"], 3)
+                entry["median_cents_err"] = round(pf["median_cents_err"], 1)
+            metrics[inst_code] = entry
+            print(f"[eval:{epoch_tag}] {inst_code}: {entry}", flush=True)
     return metrics
 
 
@@ -909,8 +1363,8 @@ def _render_eval_grid(
     image=image,
     volumes={VOL_MOUNT: vol},
     gpu="A100-40GB",
-    memory=32768,
-    timeout=7200,
+    memory=49152,
+    timeout=10800,
 )
 def train_lora(
     run_name: str = "stage0",
@@ -922,28 +1376,36 @@ def train_lora(
     grad_accum: int = 2,
     cfg_dropout: float = 0.15,
     eval_every: int = 5,
+    balance_strength: float = 0.75,
+    epoch_samples: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with mini-batching and CFG dropout."""
+    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with family-balanced sampling."""
     from concurrent.futures import ThreadPoolExecutor
 
     import soundfile as sf
     import torch
-    import torch.nn.functional as F
     from acestep.handler import AceStepHandler
     from daw_core.store import read_audio_file
-    from daw_instrument.dataset import URMP_INSTRUMENTS, load_pairs_jsonl
+    from daw_instrument.dataset import (
+        SLAKH_INSTRUMENTS,
+        URMP_INSTRUMENTS,
+        build_balanced_epoch_indices,
+        load_pairs_jsonl,
+        summarize_family_distribution,
+    )
     from peft import LoraConfig, get_peft_model
 
     torch.manual_seed(seed)
     random.seed(seed)
 
     tensor_root = Path(VOL_MOUNT) / "tensors" / run_name
+    cache_manifest = tensor_root / "cache_manifest.json"
     packed_cache = tensor_root / "packed_cache.pt"
     train_files = sorted((tensor_root / "train").glob("*.pt")) if (tensor_root / "train").is_dir() else []
     val_files = sorted((tensor_root / "val").glob("*.pt")) if (tensor_root / "val").is_dir() else []
-    if not packed_cache.is_file() and not train_files:
-        raise RuntimeError(f"No preprocessed tensors or packed_cache.pt found in {tensor_root}. Run preprocess first.")
+    if not cache_manifest.is_file() and not packed_cache.is_file() and not train_files:
+        raise RuntimeError(f"No preprocessed tensors/cache found in {tensor_root}. Run preprocess first.")
 
     run_dir = Path(VOL_MOUNT) / "runs" / run_name
     eval_dir = run_dir / "eval_audio"
@@ -997,8 +1459,55 @@ def train_lora(
 
     has_vocals = any(p.instrument_code.startswith("voc_") for p in all_pairs)
     has_guitar = any(p.instrument_code == "gtr_ac" for p in all_pairs)
+    has_slakh = any(p.instrument_code in ("piano_ac", "epiano", "gtr_el_dist", "bass_el", "synth_lead", "synth_pad") for p in all_pairs)
 
-    if has_vocals or has_guitar:
+    if has_slakh:
+        # Stage 2 comprehensive mono + bass + polyphonic chordal ear-test suite
+        vn_rw, _ = _extract_ref_wav("vn", "vn")
+        val_refs["vn"] = {
+            "ref_wav": vn_rw,
+            "caption": URMP_INSTRUMENTS["vn"][1],
+            "guide_kind": "melody",
+            "eval_mode": "mono",
+            "guidance_scale": 2.0,
+        }
+        val_refs["voc_fi"] = {
+            "ref_wav": None,
+            "caption": "solo expressive female pop singing voice in finnish, clean dry studio acapella vocals only, no instruments",
+            "lyrics": "[Verse]\nOnko oikein kysyä\nmiksi minut on tehty tällaiseksi\nolen kaunis ja vahva\nja laulan tämän yön yli",
+            "vocal_language": "fi",
+            "instrumental": False,
+            "guide_kind": "melody",
+            "eval_mode": "mono",
+            "guidance_scale": 2.5,
+        }
+        for code in ("gtr_el_dist", "synth_lead"):
+            rw, _ = _extract_ref_wav(code, code)
+            val_refs[code] = {
+                "ref_wav": rw,
+                "caption": SLAKH_INSTRUMENTS[code][1],
+                "guide_kind": "melody",
+                "eval_mode": "mono",
+                "guidance_scale": 2.0,
+            }
+        bass_rw, _ = _extract_ref_wav("bass_el", "bass_el")
+        val_refs["bass_el"] = {
+            "ref_wav": bass_rw,
+            "caption": SLAKH_INSTRUMENTS["bass_el"][1],
+            "guide_kind": "bass",
+            "eval_mode": "bass",
+            "guidance_scale": 2.0,
+        }
+        for code in ("piano_ac", "epiano", "synth_pad"):
+            rw, _ = _extract_ref_wav(code, code)
+            val_refs[f"{code}_poly"] = {
+                "ref_wav": rw,
+                "caption": SLAKH_INSTRUMENTS[code][1],
+                "guide_kind": "poly_chords",
+                "eval_mode": "poly",
+                "guidance_scale": 2.0,
+            }
+    elif has_vocals or has_guitar:
         # Stage 1 multi-family ear-test suite: Violin, Trumpet, Acoustic Guitar, English Vocals, Zero-Shot Finnish Vocals
         for inst_code in ("vn", "tpt"):
             rw, cap = _extract_ref_wav(inst_code, inst_code)
@@ -1060,9 +1569,23 @@ def train_lora(
         flush=True,
     )
 
-    # Fast parallel tensor load (and pack once into single .pt for instant future restarts)
+    # Fast tensor load: supports sharded cache_manifest.json (Stage 2), single packed_cache.pt, or individual .pt files
     t_load0 = time.perf_counter()
-    if packed_cache.is_file():
+    if cache_manifest.is_file():
+        manifest = json.loads(cache_manifest.read_text(encoding="utf-8"))
+        train_data: list[dict[str, Any]] = []
+        val_data: list[dict[str, Any]] = []
+        for shard_p in manifest.get("shards", []):
+            print(f"[train] Loading tensor shard {shard_p}...", flush=True)
+            cached = torch.load(shard_p, map_location="cpu", weights_only=False)
+            train_data.extend(cached["train"])
+            val_data.extend(cached["val"])
+        print(
+            f"[train] Loaded {len(manifest.get('shards', []))} shards "
+            f"({len(train_data)} train, {len(val_data)} val) in {time.perf_counter()-t_load0:.1f}s",
+            flush=True,
+        )
+    elif packed_cache.is_file():
         print(f"[train] Loading packed tensor cache from {packed_cache}...", flush=True)
         cached = torch.load(packed_cache, map_location="cpu", weights_only=False)
         train_data, val_data = cached["train"], cached["val"]
@@ -1079,6 +1602,23 @@ def train_lora(
         print(f"[train] Loaded {len(train_data)} train + {len(val_data)} val in {time.perf_counter()-t_load0:.1f}s. Saving packed cache...", flush=True)
         torch.save({"train": train_data, "val": val_data}, packed_cache)
         vol.commit()
+
+    train_inst_codes = [str(s.get("instrument_code", "other")) for s in train_data]
+    eff_epoch_size = epoch_samples if (epoch_samples and epoch_samples > 0) else len(train_data)
+    raw_family_dist = summarize_family_distribution(train_inst_codes)
+    preview_idx = build_balanced_epoch_indices(
+        train_inst_codes,
+        epoch_size=eff_epoch_size,
+        balance_strength=balance_strength,
+        seed=seed + 1,
+    )
+    balanced_family_dist = summarize_family_distribution([train_inst_codes[i] for i in preview_idx])
+    print(f"[train] Raw family distribution ({len(train_data)}): {raw_family_dist}", flush=True)
+    print(
+        f"[train] Balanced epoch distribution (strength={balance_strength}, epoch_size={eff_epoch_size}): "
+        f"{balanced_family_dist}",
+        flush=True,
+    )
 
     # Epoch 0 baseline ear-test BEFORE LoRA injection (reuse if already generated)
     eval_history: dict[str, Any] = {}
@@ -1107,7 +1647,7 @@ def train_lora(
 
     trainable = [p for p in model.decoder.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
-    batches_per_epoch = max(1, math.ceil(len(train_data) / batch_size))
+    batches_per_epoch = max(1, math.ceil(eff_epoch_size / batch_size))
     total_opt_steps = max(1, (batches_per_epoch * epochs) // max(1, grad_accum))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
 
@@ -1175,19 +1715,25 @@ def train_lora(
     for epoch in range(1, epochs + 1):
         t_ep0 = time.perf_counter()
         model.decoder.train()
-        random.shuffle(train_data)
+        epoch_indices = build_balanced_epoch_indices(
+            train_inst_codes,
+            epoch_size=eff_epoch_size,
+            balance_strength=balance_strength,
+            seed=seed + epoch,
+        )
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         n_batches = 0
 
-        for b_idx in range(0, len(train_data), batch_size):
-            batch_samples = train_data[b_idx : b_idx + batch_size]
+        for b_idx in range(0, len(epoch_indices), batch_size):
+            batch_idx = epoch_indices[b_idx : b_idx + batch_size]
+            batch_samples = [train_data[i] for i in batch_idx]
             loss = _batch_loss(batch_samples, apply_cfg_drop=True)
             (loss / float(grad_accum)).backward()
             running_loss += float(loss.item())
             n_batches += 1
 
-            if n_batches % grad_accum == 0 or (b_idx + batch_size) >= len(train_data):
+            if n_batches % grad_accum == 0 or (b_idx + batch_size) >= len(epoch_indices):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
                 scheduler.step()
@@ -1236,8 +1782,12 @@ def train_lora(
         "rank": rank,
         "alpha": alpha,
         "batch_size": batch_size,
+        "balance_strength": balance_strength,
+        "epoch_samples": eff_epoch_size,
         "train_samples": len(train_data),
         "val_samples": len(val_data),
+        "raw_family_distribution": raw_family_dist,
+        "balanced_epoch_distribution": balanced_family_dist,
         "final_adapter": str(final_adapter),
         "eval_history": eval_history,
         "loss_log": loss_log,
@@ -1253,6 +1803,7 @@ def main(
     stage: str = "all",
     run_name: str = "stage0",
     urmp_url: str = "",
+    slakh_url: str = SLAKH_ZENODO_URL,
     epochs: int = 20,
     lr: float = 1.5e-4,
     rank: int = 16,
@@ -1260,6 +1811,10 @@ def main(
     max_pairs: int = 0,
     max_pairs_per_singer: int = 200,
     max_guitar_train: int = 900,
+    max_slakh_tracks: int = 240,
+    max_pairs_per_slakh_class: int = 320,
+    balance_strength: float = 0.75,
+    epoch_samples: int = 0,
 ) -> None:
     if stage in ("setup", "all"):
         print("==> Stage 0 setup_assets", flush=True)
@@ -1280,10 +1835,44 @@ def main(
                 max_guitar_train=max_guitar_train,
             )
         )
-    if stage in ("train", "all", "stage1"):
-        eff_run = "stage1_super" if (stage == "stage1" and run_name == "stage0") else run_name
-        eff_rank = 32 if (stage == "stage1" and rank == 16) else rank
-        eff_alpha = 64 if (stage == "stage1" and alpha == 32) else alpha
-        print(f"==> Stage 3/3: train_lora ({eff_run}, r={eff_rank}, a={eff_alpha}, epochs={epochs})", flush=True)
-        res = train_lora.remote(run_name=eff_run, epochs=epochs, lr=lr, rank=eff_rank, alpha=eff_alpha)
+    if stage in ("setup_stage2", "stage2"):
+        print(f"==> Stage 2 (1/3): setup_stage2 (Slakh2100 up to {max_slakh_tracks} clean tracks)", flush=True)
+        print(setup_stage2.remote(max_tracks=max_slakh_tracks, slakh_url=slakh_url))
+    if stage in ("preprocess_stage2", "stage2"):
+        eff_run = "stage2_super" if (stage in ("stage2", "preprocess_stage2") and run_name == "stage0") else run_name
+        print(f"==> Stage 2 (2/3): preprocess_stage2 ({eff_run})", flush=True)
+        print(
+            preprocess_stage2.remote(
+                run_name=eff_run,
+                max_pairs_per_class=max_pairs_per_slakh_class,
+            )
+        )
+    if stage in ("train", "all", "stage1", "stage2"):
+        if stage == "stage2" and run_name == "stage0":
+            eff_run = "stage2_super"
+        elif stage == "stage1" and run_name == "stage0":
+            eff_run = "stage1_super"
+        else:
+            eff_run = run_name
+        if stage == "stage2" and rank == 16:
+            eff_rank, eff_alpha = 48, 96
+        elif stage == "stage1" and rank == 16:
+            eff_rank, eff_alpha = 32, 64
+        else:
+            eff_rank, eff_alpha = rank, alpha
+        eff_epoch_samples = 4800 if (stage == "stage2" and epoch_samples == 0) else epoch_samples
+        print(
+            f"==> Train LoRA ({eff_run}, r={eff_rank}, a={eff_alpha}, epochs={epochs}, "
+            f"balance={balance_strength}, epoch_samples={eff_epoch_samples})",
+            flush=True,
+        )
+        res = train_lora.remote(
+            run_name=eff_run,
+            epochs=epochs,
+            lr=lr,
+            rank=eff_rank,
+            alpha=eff_alpha,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+        )
         print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
