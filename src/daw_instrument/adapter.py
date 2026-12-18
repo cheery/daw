@@ -26,6 +26,7 @@ _DEFAULT_PYTHON_CANDIDATES = (
 )
 _DEFAULT_LORA_CANDIDATES = (
     _REPO_ROOT / "loras" / "stage2_xl_super",
+    _REPO_ROOT / "loras" / "stage2_turbo_super",
     _REPO_ROOT / "loras" / "stage2_super",
     _REPO_ROOT / "loras" / "stage1_super",
     _REPO_ROOT / "loras" / "stage0_urmp",
@@ -167,6 +168,7 @@ class SuperInstrumentAdapter:
         vocal_language = str(req.params.get("vocal_language", "fi" if lyrics_text else "unknown"))
         cfg_path = str(req.params.get("config_path") or infer_config_path_from_lora(lora_path))
         is_xl = "xl" in cfg_path.lower()
+        is_turbo = "turbo" in cfg_path.lower()
 
         # Prefix-Inpaint continuation: prepend lossless real audio from pre_roll (or anchor if requested)
         # so ACE-Step `lego` locks exact synth patch / EQ / room acoustics across bar boundaries.
@@ -192,10 +194,13 @@ class SuperInstrumentAdapter:
             take_tail=prefix_take_tail,
         )
 
-        # Smart defaults validated on 4B XL: 0.85 LoRA scale preserves cleaner native vocal prosody
-        # while 1.0 keeps instruments locked; 2.5 CFG tightens timbre adherence when anchored.
-        default_lora_scale = 0.85 if (is_xl and lyrics_text) else 1.0
-        default_cfg = 2.5 if (ref_audio or prefix_samples > 0) else 2.0
+        # Smart defaults validated on 4B XL & 2B Turbo:
+        # - Turbo uses 8 distilled steps, shift=3.0, CFG=1.0 (no double forward pass).
+        # - 4B XL uses 0.85 LoRA scale on vocals for cleaner native prosody and 1.0 on instruments.
+        default_lora_scale = 0.85 if ((is_xl or is_turbo) and lyrics_text) else 1.0
+        default_cfg = 1.0 if is_turbo else (2.5 if (ref_audio or prefix_samples > 0) else 2.0)
+        default_steps = 8 if is_turbo else 24
+        default_shift = 3.0 if (is_xl or is_turbo) else 1.0
 
         bpm_val = 120.0
         for te in sorted(req.grid.tempo_events, key=lambda e: e.tick):
@@ -212,11 +217,17 @@ class SuperInstrumentAdapter:
             out_wav = tmp / "output.wav"
             write_audio_file(guide_wav, composite_guide, req.sample_rate)
 
+            use_warm = (
+                bool(req.params.get("persistent_worker", True))
+                and hasattr(self.worker_manager, "run_persistent")
+                and (self.worker_script.resolve() == _WORKER_SCRIPT.resolve())
+            )
+            cmd = [str(self.python_executable), str(self.worker_script)] + (["--serve"] if use_warm else [])
             spec = WorkerSpec(
                 name="super_instrument",
-                command=[str(self.python_executable), str(self.worker_script)],
+                command=cmd,
                 requires_gpu=str(req.params.get("device", "auto")) != "cpu",
-                estimated_vram_gb=10.0,
+                estimated_vram_gb=6.0 if is_turbo else 10.0,
             )
             payload: dict[str, Any] = {
                 "guide_audio_path": str(guide_wav),
@@ -236,11 +247,16 @@ class SuperInstrumentAdapter:
                 "keyscale": str(req.params.get("keyscale") or req.grid.key or ""),
                 "config_path": cfg_path,
                 "device": str(req.params.get("device", "auto")),
-                "steps": int(req.params.get("steps", 40)),
+                "steps": int(req.params.get("steps", default_steps)),
+                "shift": float(req.params.get("shift", default_shift)),
                 "guidance_scale": float(req.params.get("guidance_scale", default_cfg)),
                 "seed": seed,
             }
-            resp = self.worker_manager.run_once(spec, payload)
+            resp = (
+                self.worker_manager.run_persistent(spec, payload)
+                if use_warm
+                else self.worker_manager.run_once(spec, payload)
+            )
             audio, sr = read_audio_file(Path(resp["audio_path"]), target_sr=req.sample_rate)
             return RenderResult(
                 audio=audio,
@@ -248,8 +264,10 @@ class SuperInstrumentAdapter:
                 adapter=self.name,
                 params={
                     "backend": "ace_step",
+                    "config_path": cfg_path,
                     "lora_path": payload["lora_path"],
                     "lora_scale": payload["lora_scale"],
+                    "steps": payload["steps"],
                     "guidance_scale": payload["guidance_scale"],
                     "prefix_inpaint": prefix_samples > 0,
                     "prefix_sec": round(prefix_sec, 3),

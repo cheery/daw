@@ -1986,6 +1986,20 @@
     } catch (_) {}
   }
 
+  if (elSiLora) {
+    elSiLora.addEventListener("change", () => {
+      const isTurbo = /turbo/i.test(elSiLora.value || "");
+      const siSteps = document.getElementById("si-steps");
+      if (isTurbo) {
+        if (siSteps) siSteps.value = "8";
+        if (elSiCfg) elSiCfg.value = "1.0";
+      } else {
+        if (siSteps && siSteps.value === "8") siSteps.value = "24";
+        if (elSiCfg && parseFloat(elSiCfg.value) <= 1.0) elSiCfg.value = "2.0";
+      }
+    });
+  }
+
   if (elSiRenderBtn) {
     elSiRenderBtn.addEventListener("click", async () => {
       if (!state.selectedTrackId) {
@@ -2011,10 +2025,11 @@
           method: "POST",
           body: JSON.stringify({ start_bar: sb, end_bar: eb, notes: regionNotes, lyrics: regionLyrics }),
         });
+        const siStepsEl = document.getElementById("si-steps");
         const params = {
           caption: (elSiCaption && elSiCaption.value.trim()) || "solo expressive musical instrument",
           guidance_scale: parseFloat((elSiCfg && elSiCfg.value) || "2.0") || 2.0,
-          steps: 40,
+          steps: parseInt((siStepsEl && siStepsEl.value) || "24", 10) || 24,
         };
         const siLoraScaleEl = document.getElementById("si-lora-scale");
         if (siLoraScaleEl && siLoraScaleEl.value.trim() !== "") {

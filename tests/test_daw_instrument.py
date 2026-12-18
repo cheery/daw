@@ -605,3 +605,83 @@ def test_prefix_inpaint_composite_and_adapter_wiring(tmp_path):
     assert pl2["repainting_start"] == 0.0
     assert abs(pl2["lora_scale"] - 1.0) < 1e-6       # Instrumental default!
     assert res_no.params["prefix_inpaint"] is False
+
+
+def test_persistent_worker_reuse_and_turbo_defaults(tmp_path):
+    """Verify WorkerManager.run_persistent reuses one warm PID and Turbo adapter defaults to 8 steps / CFG 1.0."""
+    import json
+    import sys
+    from daw_core import Grid, NoteEvent, TempoEvent, TrackIdentity
+    from daw_core.protocols import GenerateRequest
+    from daw_core.store import write_audio_file
+    from daw_core.worker import WorkerManager, WorkerSpec
+    from daw_instrument.adapter import SuperInstrumentAdapter, infer_config_path_from_lora
+
+    worker_py = tmp_path / "echo_serve.py"
+    worker_py.write_text(
+        "import json, os, sys\n"
+        "count = 0\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    job = json.loads(line)\n"
+        "    count += 1\n"
+        "    print(json.dumps({'ok': True, 'pid': os.getpid(), 'count': count, 'val': job.get('v')}), flush=True)\n",
+        encoding="utf-8",
+    )
+    wm = WorkerManager()
+    try:
+        spec = WorkerSpec(name="echo_test", command=[sys.executable, str(worker_py)], requires_gpu=True)
+        r1 = wm.run_persistent(spec, {"v": 1})
+        r2 = wm.run_persistent(spec, {"v": 2})
+        assert r1["pid"] == r2["pid"]
+        assert r1["count"] == 1 and r2["count"] == 2
+    finally:
+        wm.close()
+
+    # Turbo LoRA auto-detection sets 8 steps, shift=3.0, CFG=1.0
+    turbo_lora = tmp_path / "stage2_turbo_super"
+    turbo_lora.mkdir()
+    (turbo_lora / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "/vol/checkpoints/acestep-v15-turbo", "r": 32}),
+        encoding="utf-8",
+    )
+    assert infer_config_path_from_lora(turbo_lora) == "acestep-v15-turbo"
+
+    captured: list[dict] = []
+
+    class _FakeWM:
+        def run_once(self, spec, payload):
+            captured.append(dict(payload))
+            out_p = Path(payload["output_path"])
+            write_audio_file(out_p, np.zeros((payload["target_samples"], 2), dtype=np.float32), 48000)
+            return {"ok": True, "audio_path": str(out_p), "metadata": {"mock": True}}
+
+    adapter = SuperInstrumentAdapter(
+        worker_manager=_FakeWM(),  # type: ignore[arg-type]
+        python_executable=Path(sys.executable),
+        default_lora_path=turbo_lora,
+    )
+    req = GenerateRequest(
+        track_id="lead",
+        role="synth",
+        start_bar=1,
+        end_bar=5,
+        duration_samples=48000 * 8,
+        sample_rate=48000,
+        grid=Grid(key="Am", tempo_events=[TempoEvent(tick=0, bpm=120.0)]),
+        ppq=480,
+        notes=[NoteEvent(id="n1", start_tick=0, duration_ticks=960, pitch=69, velocity=96)],
+        chords=[],
+        lyrics=[],
+        identity=TrackIdentity(type="prompt", prompt="solo analog synth lead"),
+        context_audio={},
+        params={},
+        seed=9,
+    )
+    res = adapter.generate(req)
+    assert len(captured) == 1
+    assert captured[0]["config_path"] == "acestep-v15-turbo"
+    assert captured[0]["steps"] == 8
+    assert abs(captured[0]["guidance_scale"] - 1.0) < 1e-6
+    assert abs(captured[0]["shift"] - 3.0) < 1e-6
+    assert res.params["steps"] == 8

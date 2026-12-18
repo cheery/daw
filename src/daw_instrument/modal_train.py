@@ -858,15 +858,44 @@ def setup_xl() -> dict[str, Any]:
 @app.function(
     image=image,
     volumes={VOL_MOUNT: vol},
-    gpu="A100-40GB",
-    memory=32768,
-    timeout=5400,
+    cpu=4,
+    memory=8192,
+    timeout=3600,
 )
-def preprocess_stage2_xl(
-    run_name: str = "stage2_xl_super",
+def setup_turbo() -> dict[str, Any]:
+    """Ensure ACE-Step 1.5 Turbo 2B (`acestep-v15-turbo`) is cached on the persistent Modal Volume."""
+    from acestep.model_downloader import download_main_model, download_submodel
+
+    ckpt_dir = Path(VOL_MOUNT) / "checkpoints"
+    turbo_dir = ckpt_dir / "acestep-v15-turbo"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    if (turbo_dir / "config.json").is_file() and (
+        (turbo_dir / "model.safetensors").is_file() or list(turbo_dir.glob("model-*.safetensors"))
+    ):
+        print(f"[setup_turbo] acestep-v15-turbo already present at {turbo_dir}, skipping download.", flush=True)
+        return {"turbo_dir": str(turbo_dir), "skipped": True}
+
+    print("[setup_turbo] Downloading acestep-v15-turbo (2B 8-step distilled DiT) onto Modal Volume...", flush=True)
+    ok_t, msg_t = download_submodel("acestep-v15-turbo", ckpt_dir)
+    if not ok_t:
+        # Some ACE-Step versions bundle turbo inside download_main_model
+        ok_t, msg_t = download_main_model(ckpt_dir)
+    print(f"[setup_turbo] ok={ok_t} {msg_t}", flush=True)
+    if not (turbo_dir / "config.json").is_file():
+        raise RuntimeError(f"acestep-v15-turbo download failed: {msg_t}")
+    vol.commit()
+    return {"turbo_dir": str(turbo_dir), "skipped": False}
+
+
+def _preprocess_stage2_encoder_override(
+    *,
+    run_name: str,
+    config_path: str,
+    cache_filename: str,
     source_run: str = "stage2_super",
 ) -> dict[str, Any]:
-    """Refresh ONLY 4B XL `encoder_hidden_states` for all Stage 1+2 pairs (reusing 100% identical VAE latents)."""
+    """Refresh ONLY model-specific `encoder_hidden_states` for all Stage 1+2 pairs (reusing identical VAE latents)."""
     from concurrent.futures import ThreadPoolExecutor
 
     import numpy as np
@@ -877,6 +906,7 @@ def preprocess_stage2_xl(
     from acestep.training.dataset_builder_modules.preprocess_text import encode_text
     from daw_instrument.dataset import _read_audio_slice, load_pairs_jsonl
 
+    tag = f"preprocess:{config_path}"
     src_root = Path(VOL_MOUNT) / "tensors" / source_run
     out_root = Path(VOL_MOUNT) / "tensors" / run_name
     out_root.mkdir(parents=True, exist_ok=True)
@@ -893,15 +923,14 @@ def preprocess_stage2_xl(
     shutil.copyfile(va_jsonl, out_root / "pairs_val.jsonl")
     all_pairs = load_pairs_jsonl(tr_jsonl) + load_pairs_jsonl(va_jsonl)
 
-    # Deduplicate by pair_id preserving order
     unique_pairs = list({p.pair_id: p for p in all_pairs}.values())
-    print(f"[preprocess_stage2_xl] Refreshing 4B XL encoder states for {len(unique_pairs)} pairs...", flush=True)
+    print(f"[{tag}] Refreshing encoder states for {len(unique_pairs)} pairs...", flush=True)
 
-    enc_cache_path = out_root / "xl_enc_cache.pt"
+    enc_cache_path = out_root / cache_filename
     enc_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     if enc_cache_path.is_file():
         enc_cache = torch.load(enc_cache_path, map_location="cpu", weights_only=False)
-        print(f"[preprocess_stage2_xl] Resuming from existing xl_enc_cache ({len(enc_cache)} already encoded).", flush=True)
+        print(f"[{tag}] Resuming from existing cache ({len(enc_cache)} already encoded).", flush=True)
 
     ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
     if ckpt_link.exists() or ckpt_link.is_symlink():
@@ -914,13 +943,13 @@ def preprocess_stage2_xl(
     dit = AceStepHandler()
     msg, ok = dit.initialize_service(
         project_root=ACESTEP_ROOT,
-        config_path="acestep-v15-xl-base",
+        config_path=config_path,
         device="cuda",
         use_flash_attention=False,
         compile_model=False,
     )
     if not ok:
-        raise RuntimeError(f"ACE-Step XL init failed: {msg}")
+        raise RuntimeError(f"ACE-Step ({config_path}) init failed: {msg}")
 
     device = dit.device
     dtype = dit.dtype
@@ -950,7 +979,7 @@ def preprocess_stage2_xl(
 
     t0 = time.perf_counter()
     todo = [p for p in unique_pairs if p.pair_id not in enc_cache]
-    print(f"[preprocess_stage2_xl] Remaining to encode: {len(todo)}/{len(unique_pairs)}", flush=True)
+    print(f"[{tag}] Remaining to encode: {len(todo)}/{len(unique_pairs)}", flush=True)
 
     done = 0
     chunk_size = 64
@@ -992,19 +1021,19 @@ def preprocess_stage2_xl(
                 )
                 if done % 200 == 0 or done == len(todo):
                     dt = time.perf_counter() - t0
-                    print(f"[preprocess_stage2_xl] {done}/{len(todo)} ({dt:.1f}s, {done/max(dt,0.1):.1f}/s)", flush=True)
+                    print(f"[{tag}] {done}/{len(todo)} ({dt:.1f}s, {done/max(dt,0.1):.1f}/s)", flush=True)
                 if done % 1500 == 0:
                     torch.save(enc_cache, enc_cache_path)
                     vol.commit()
 
-    print(f"[preprocess_stage2_xl] Saving {len(enc_cache)} XL encoder entries -> {enc_cache_path}...", flush=True)
+    print(f"[{tag}] Saving {len(enc_cache)} encoder entries -> {enc_cache_path}...", flush=True)
     torch.save(enc_cache, enc_cache_path)
     manifest_p = out_root / "cache_manifest.json"
     manifest_p.write_text(
         json.dumps(
             {
                 "run_name": run_name,
-                "config_path": "acestep-v15-xl-base",
+                "config_path": config_path,
                 "shards": shards,
                 "encoder_override": str(enc_cache_path),
                 "encoded_pairs": len(enc_cache),
@@ -1016,11 +1045,52 @@ def preprocess_stage2_xl(
     vol.commit()
     return {
         "run_name": run_name,
+        "config_path": config_path,
         "encoded_pairs": len(enc_cache),
         "shards": shards,
         "encoder_override": str(enc_cache_path),
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=5400,
+)
+def preprocess_stage2_xl(
+    run_name: str = "stage2_xl_super",
+    source_run: str = "stage2_super",
+) -> dict[str, Any]:
+    """Refresh ONLY 4B XL `encoder_hidden_states` for all Stage 1+2 pairs (reusing 100% identical VAE latents)."""
+    return _preprocess_stage2_encoder_override(
+        run_name=run_name,
+        config_path="acestep-v15-xl-base",
+        cache_filename="xl_enc_cache.pt",
+        source_run=source_run,
+    )
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=5400,
+)
+def preprocess_stage2_turbo(
+    run_name: str = "stage2_turbo_super",
+    source_run: str = "stage2_super",
+) -> dict[str, Any]:
+    """Refresh ONLY 2B Turbo `encoder_hidden_states` for all Stage 1+2 pairs (reusing 100% identical VAE latents)."""
+    return _preprocess_stage2_encoder_override(
+        run_name=run_name,
+        config_path="acestep-v15-turbo",
+        cache_filename="turbo_enc_cache.pt",
+        source_run=source_run,
+    )
 
 
 @app.function(
@@ -1516,6 +1586,8 @@ def _render_eval_grid(
     eval_dir: Path,
     epoch_tag: str,
     val_refs: dict[str, dict[str, Any]],
+    *,
+    config_path: str = "acestep-v15-base",
 ) -> dict[str, Any]:
     """Render unseen monophonic, bass, and polyphonic eval guides across target instruments & vocals."""
     import soundfile as sf
@@ -1552,7 +1624,9 @@ def _render_eval_grid(
         lyrics = str(spec.get("lyrics", "[Instrumental]"))
         vocal_language = str(spec.get("vocal_language", "unknown"))
         instrumental = bool(spec.get("instrumental", lyrics.strip().lower() == "[instrumental]"))
-        cfg_scale = float(spec.get("guidance_scale", 2.0))
+        is_turbo = "turbo" in config_path.lower()
+        is_xl = "xl" in config_path.lower()
+        cfg_scale = 1.0 if is_turbo else float(spec.get("guidance_scale", 2.0))
         eval_mode = str(spec.get("eval_mode", "poly" if guide_kind == "poly_chords" else ("bass" if guide_kind == "bass" else "mono")))
 
         params = GenerationParams(
@@ -1570,10 +1644,10 @@ def _render_eval_grid(
             keyscale=keyscale,
             timesignature="4",
             duration=16.0,
-            inference_steps=40,
+            inference_steps=8 if is_turbo else 40,
             guidance_scale=cfg_scale,
-            use_adg=True,
-            shift=1.0,
+            use_adg=(not is_turbo),
+            shift=3.0 if (is_turbo or is_xl) else 1.0,
             seed=1234,
             thinking=False,
         )
@@ -1886,7 +1960,7 @@ def _train_lora_core(
     # Epoch 0 baseline ear-test BEFORE LoRA injection (reuse if already generated)
     eval_history: dict[str, Any] = {}
     if not (eval_dir / "epoch_00_vn.flac").is_file():
-        eval_history["epoch_00"] = _render_eval_grid(dit, eval_dir, "epoch_00", val_refs)
+        eval_history["epoch_00"] = _render_eval_grid(dit, eval_dir, "epoch_00", val_refs, config_path=config_path)
         vol.commit()
     else:
         print("[train] epoch_00 baseline eval audio already exists on Volume, skipping re-render.", flush=True)
@@ -1943,16 +2017,29 @@ def _train_lora_core(
             enc_mask.to(device, non_blocking=True),
         )
 
+    is_turbo = "turbo" in config_path.lower()
+    eff_cfg_dropout = 0.0 if is_turbo else cfg_dropout
+    # Official ACE-Step 1.5 Turbo shift=3.0 discrete 8-step schedule (matches inference!)
+    turbo_timesteps = torch.tensor(
+        [1.0, 0.9545454545454546, 0.9, 0.8333333333333334, 0.75, 0.6428571428571429, 0.5, 0.3],
+        device=device,
+        dtype=dtype,
+    )
+
     def _batch_loss(samples: list[dict[str, Any]], apply_cfg_drop: bool) -> torch.Tensor:
         x0, ctx, attn, enc_hs, enc_mask = _collate(samples)
         B = x0.shape[0]
 
-        if apply_cfg_drop and cfg_dropout > 0.0:
-            drop_mask = (torch.rand((B, 1, 1), device=device) < cfg_dropout)
+        if apply_cfg_drop and eff_cfg_dropout > 0.0:
+            drop_mask = (torch.rand((B, 1, 1), device=device) < eff_cfg_dropout)
             enc_hs = torch.where(drop_mask, null_emb.expand_as(enc_hs), enc_hs)
 
         x1 = torch.randn_like(x0)
-        t = torch.sigmoid(torch.randn((B,), device=device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3).to(dtype)
+        if is_turbo:
+            t_idx = torch.randint(0, turbo_timesteps.shape[0], (B,), device=device)
+            t = turbo_timesteps[t_idx]
+        else:
+            t = torch.sigmoid(torch.randn((B,), device=device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3).to(dtype)
         t_ = t.view(B, 1, 1)
         xt = t_ * x1 + (1.0 - t_) * x0
 
@@ -2033,7 +2120,7 @@ def _train_lora_core(
             ckpt_out = run_dir / f"epoch_{epoch:03d}" / "adapter"
             ckpt_out.parent.mkdir(parents=True, exist_ok=True)
             model.decoder.save_pretrained(str(ckpt_out))
-            eval_history[f"epoch_{epoch:03d}"] = _render_eval_grid(dit, eval_dir, f"epoch_{epoch:03d}", val_refs)
+            eval_history[f"epoch_{epoch:03d}"] = _render_eval_grid(dit, eval_dir, f"epoch_{epoch:03d}", val_refs, config_path=config_path)
             vol.commit()
 
     final_adapter = run_dir / "final" / "adapter"
@@ -2140,6 +2227,44 @@ def train_lora_xl(
     )
 
 
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=49152,
+    timeout=10800,
+)
+def train_lora_turbo(
+    run_name: str = "stage2_turbo_super",
+    epochs: int = 20,
+    lr: float = 1.5e-4,
+    rank: int = 48,
+    alpha: int = 96,
+    batch_size: int = 8,
+    grad_accum: int = 2,
+    eval_every: int = 5,
+    balance_strength: float = 0.75,
+    epoch_samples: int = 4800,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train 2B 8-step distilled `acestep-v15-turbo` Super-Instrument LoRA on A100-40GB."""
+    return _train_lora_core(
+        run_name=run_name,
+        config_path="acestep-v15-turbo",
+        epochs=epochs,
+        lr=lr,
+        rank=rank,
+        alpha=alpha,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        cfg_dropout=0.0,
+        eval_every=eval_every,
+        balance_strength=balance_strength,
+        epoch_samples=epoch_samples,
+        seed=seed,
+    )
+
+
 @app.local_entrypoint()
 def main(
     stage: str = "all",
@@ -2189,6 +2314,33 @@ def main(
                 max_pairs_per_class=max_pairs_per_slakh_class,
             )
         )
+    if stage in ("setup_turbo", "stage2_turbo"):
+        print("==> 2B Turbo (1/3): setup_turbo (ensure acestep-v15-turbo on Volume)", flush=True)
+        print(setup_turbo.remote())
+    if stage in ("preprocess_stage2_turbo", "stage2_turbo"):
+        eff_run = "stage2_turbo_super" if run_name == "stage0" else run_name
+        print(f"==> 2B Turbo (2/3): preprocess_stage2_turbo ({eff_run})", flush=True)
+        print(preprocess_stage2_turbo.remote(run_name=eff_run))
+    if stage in ("train_turbo", "stage2_turbo"):
+        eff_run = "stage2_turbo_super" if run_name == "stage0" else run_name
+        eff_rank = 48 if rank == 16 else rank
+        eff_alpha = 96 if alpha == 32 else alpha
+        eff_epoch_samples = 4800 if epoch_samples == 0 else epoch_samples
+        print(
+            f"==> 2B Turbo (3/3): train_lora_turbo ({eff_run}, r={eff_rank}, a={eff_alpha}, epochs={epochs}, "
+            f"lr={lr}, balance={balance_strength}, epoch_samples={eff_epoch_samples})",
+            flush=True,
+        )
+        res = train_lora_turbo.remote(
+            run_name=eff_run,
+            epochs=epochs,
+            lr=lr,
+            rank=eff_rank,
+            alpha=eff_alpha,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
     if stage in ("setup_xl", "stage2_xl"):
         print("==> 4B XL (1/3): setup_xl (download acestep-v15-xl-base onto Volume)", flush=True)
         print(setup_xl.remote())
