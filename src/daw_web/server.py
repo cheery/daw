@@ -654,17 +654,46 @@ class DawWebApp:
             return {"report": rep, "project": self.get_project_payload()}
 
     def list_loras(self) -> dict[str, Any]:
+        from daw_instrument.adapter import infer_config_path_from_lora, resolve_default_lora
+
         repo_root = Path(__file__).resolve().parents[2]
         loras_root = repo_root / "loras"
         loras: list[dict[str, str]] = []
         refs: list[dict[str, str]] = []
+        default_path = resolve_default_lora()
+        default_name = ""
+        priority = {
+            "stage4_fi_xl": 0,
+            "stage4_fi_xl_blend50": 1,
+            "stage3_fi_turbo": 2,
+            "stage3_fi_xl": 3,
+            "stage3_fi_xl_blend50": 4,
+            "stage2_xl_super": 5,
+            "stage2_turbo_super": 6,
+            "stage2_super": 7,
+            "stage1_super": 8,
+            "stage0_urmp": 9,
+        }
         if loras_root.is_dir():
             for cfg in sorted(loras_root.rglob("adapter_config.json")):
                 d = cfg.parent
-                loras.append({"name": str(d.relative_to(loras_root)), "path": str(d.resolve())})
+                rel = str(d.relative_to(loras_root))
+                resolved = str(d.resolve())
+                cfg_name = infer_config_path_from_lora(d)
+                kind = "2B Turbo" if "turbo" in cfg_name else ("4B XL" if "-xl-" in cfg_name else "2B")
+                if default_path and str(Path(default_path).resolve()) == resolved:
+                    default_name = rel
+                loras.append({
+                    "name": rel,
+                    "label": f"{rel} ({kind})",
+                    "kind": kind,
+                    "config_path": cfg_name,
+                    "path": resolved,
+                })
+            loras.sort(key=lambda item: (priority.get(item["name"], 50), item["name"]))
             for ref in sorted(loras_root.rglob("ref_*.wav")):
                 refs.append({"name": ref.stem, "path": str(ref.resolve())})
-        return {"loras": loras, "refs": refs}
+        return {"loras": loras, "refs": refs, "default_lora": default_name}
 
     def list_revisions(self) -> dict[str, Any]:
         with self._lock:

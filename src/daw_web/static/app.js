@@ -2018,9 +2018,10 @@
     try {
       const data = await api("/api/loras");
       if (elSiLora && data.loras) {
+        const defLbl = data.default_lora ? ` (${data.default_lora})` : "";
         elSiLora.innerHTML =
-          `<option value="">LoRA: Auto</option>` +
-          data.loras.map((l) => `<option value="${l.path}">${l.name}</option>`).join("");
+          `<option value="">LoRA: Auto${defLbl}</option>` +
+          data.loras.map((l) => `<option value="${l.path}">${l.label || l.name}</option>`).join("");
       }
       if (elSiRef && data.refs) {
         elSiRef.innerHTML =
