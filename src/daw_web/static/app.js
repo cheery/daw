@@ -1639,12 +1639,34 @@
   // ── Lyrics -> Guide Notes Generator (Finnish-aware syllabifier + contour) ──
 
   const FI_VOWELS = new Set(["a", "e", "i", "o", "u", "y", "ä", "ö", "å"]);
+  const FI_VOICELESS = new Set(["k", "p", "t", "s", "h", "f", "c", "q", "x"]);
   const FI_DIPHTHONGS = new Set([
     "ai", "ei", "oi", "ui", "yi", "äi", "öi",
     "au", "eu", "iu", "ou",
     "ey", "iy", "äy", "öy",
     "ie", "uo", "yö",
   ]);
+
+  function finnishPhoneticGapSec(prevRawSyl, nextRawSyl, sameWord) {
+    const p = (prevRawSyl || "").toLowerCase().replace(/[^a-zäöå]/g, "");
+    const n = (nextRawSyl || "").toLowerCase().replace(/[^a-zäöå]/g, "");
+    const endC = p.length ? p[p.length - 1] : "";
+    const begC = n.length ? n[0] : "";
+    const endVless = FI_VOICELESS.has(endC);
+    const begVless = FI_VOICELESS.has(begC);
+    if (!sameWord) {
+      if (endVless && begVless) return 0.095;
+      if (begVless) return 0.065;
+      if (endVless) return 0.050;
+      return 0.022;
+    }
+    if (endVless && begVless) {
+      return endC === begC ? 0.105 : 0.090;
+    }
+    if (begVless) return 0.055;
+    if (endVless) return 0.040;
+    return 0.0; // Voiced-to-voiced inside a word: seamless legato!
+  }
   const NOTE_PC_MAP = {
     C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5,
     "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11, H: 11,
@@ -1759,15 +1781,23 @@
     rawPhrases.forEach((phrase, pIdx) => {
       const words = phrase.split(/\s+/).filter(Boolean);
       const phraseStartIdx = tokens.length;
-      words.forEach((w) => {
+      words.forEach((w, wIdx) => {
         const punctMatch = w.match(/([.,!?;:]+)$/);
         const punct = punctMatch ? punctMatch[1] : "";
         const syls = syllabifyWord(w, lang);
         syls.forEach((s, sIdx) => {
-          const isLong = /([aeiouyäöå])\1/i.test(s) || (sIdx === syls.length - 1 && punct !== "");
+          const sl = s.toLowerCase();
+          const hasDiphthong = sl.length >= 2 && [...FI_DIPHTHONGS].some((d) => sl.includes(d));
+          const isClosed = /[bcdfghjklmnpqrstvwxz]$/.test(sl);
+          const isLong =
+            /([aeiouyäöå])\1/i.test(s) ||
+            hasDiphthong ||
+            (isClosed && sIdx < syls.length - 1) ||
+            (sIdx === syls.length - 1 && punct !== "");
           tokens.push({
             text: sIdx < syls.length - 1 ? `${s}-` : s,
             rawSyl: s,
+            wordKey: `${pIdx}:${wIdx}`,
             wordStart: sIdx === 0,
             wordEnd: sIdx === syls.length - 1,
             isLong,
@@ -1842,6 +1872,8 @@
     const newNotes = [];
     const newLyrics = [];
     const stepTicks = ppq / 4;
+    const bpm = Number(state.project.bpm) || 120;
+    const ticksPerSec = (bpm / 60.0) * ppq;
     let prevScaleIdx = midIdx;
 
     for (let i = 0; i < plan.length; i++) {
@@ -1853,9 +1885,21 @@
       if (startTick >= t1 - stepTicks) break;
 
       if (i + 1 < plan.length) {
+        const nextTok = plan[i + 1].tok;
         const nextRelStart = Math.round((plan[i + 1].startBeat * scale * ppq) / stepTicks) * stepTicks;
-        const maxDur = nextRelStart - relStartTicks - Math.round(stepTicks * 0.15);
-        if (maxDur >= stepTicks) durTicks = Math.min(durTicks, maxDur);
+        const slotTicks = nextRelStart - relStartTicks;
+        const sameWord = tok.wordKey === nextTok.wordKey;
+        const isPhraseBreak = tok.phraseEnd || (tok.punct && /[.,!?;:]/.test(tok.punct));
+        if (!isPhraseBreak && slotTicks > 0) {
+          // Phonetic voicing-aware Finnish boundary: 0ms legato for voiced, real F0 gap for k/p/t/s/h!
+          const gapSec = finnishPhoneticGapSec(tok.rawSyl, nextTok.rawSyl, sameWord);
+          const gapTicks = Math.round(gapSec * ticksPerSec);
+          const minNoteTicks = Math.max(60, Math.round(0.06 * ticksPerSec));
+          durTicks = Math.max(minNoteTicks, slotTicks - gapTicks);
+        } else {
+          const maxDur = slotTicks - Math.round(stepTicks * 0.15);
+          if (maxDur >= stepTicks) durTicks = Math.min(durTicks, maxDur);
+        }
       }
       durTicks = Math.min(durTicks, t1 - startTick);
 
