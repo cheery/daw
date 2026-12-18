@@ -465,3 +465,61 @@ def extract_f0_rms(
             f0[i] = float(sample_rate / max(1.0, lag))
 
     return f0, rms
+
+
+def f0_rms_to_quantized_notes(
+    f0_hz: np.ndarray,
+    rms: np.ndarray,
+    hop_sec: float = 0.02,
+    *,
+    min_note_sec: float = 0.08,
+    smooth_frames: int = 5,
+) -> list[GuideNote]:
+    """Quantize a frame-level F0/RMS curve into clean stepped discrete GuideNotes (like Piano Roll input)."""
+    f0 = np.asarray(f0_hz, dtype=np.float64)
+    rv = np.asarray(rms, dtype=np.float64)
+    n = len(f0)
+    if n == 0:
+        return []
+
+    max_rms = float(np.max(rv)) + 1e-9
+    pitches = np.full(n, -1, dtype=np.int32)
+    voiced_mask = (f0 > 20.0) & (rv >= 0.05 * max_rms)
+    if not np.any(voiced_mask):
+        return []
+    pitches[voiced_mask] = np.clip(np.rint(69.0 + 12.0 * np.log2(f0[voiced_mask] / 440.0)), 24, 108).astype(np.int32)
+
+    # Median-smooth voiced pitches inside a small window to avoid single-frame pitch jitter
+    half = max(1, smooth_frames // 2)
+    smoothed = pitches.copy()
+    for i in range(n):
+        if pitches[i] < 0:
+            continue
+        win = pitches[max(0, i - half) : min(n, i + half + 1)]
+        v = win[win >= 0]
+        if len(v) > 0:
+            smoothed[i] = int(np.median(v))
+
+    notes: list[GuideNote] = []
+    i = 0
+    while i < n:
+        p = int(smoothed[i])
+        if p < 0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and int(smoothed[j]) == p:
+            j += 1
+        dur = (j - i) * hop_sec
+        if dur >= min_note_sec:
+            vel = float(np.clip(np.mean(rv[i:j]) / max_rms, 0.25, 1.0))
+            notes.append(
+                GuideNote(
+                    start_sec=round(i * hop_sec, 4),
+                    end_sec=round(j * hop_sec, 4),
+                    pitch=p,
+                    velocity=round(vel, 3),
+                )
+            )
+        i = j
+    return notes

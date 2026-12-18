@@ -25,7 +25,9 @@ _DEFAULT_PYTHON_CANDIDATES = (
     Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
 )
 _DEFAULT_LORA_CANDIDATES = (
+    _REPO_ROOT / "loras" / "stage3_fi_xl",
     _REPO_ROOT / "loras" / "stage2_xl_super",
+    _REPO_ROOT / "loras" / "stage3_fi_turbo",
     _REPO_ROOT / "loras" / "stage2_turbo_super",
     _REPO_ROOT / "loras" / "stage2_super",
     _REPO_ROOT / "loras" / "stage1_super",

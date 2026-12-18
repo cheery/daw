@@ -60,6 +60,7 @@ image = (
         "vector-quantize-pytorch",
         "pydantic",
         "pyyaml",
+        "pyarrow",
         "tqdm",
     )
     .run_commands(
@@ -1056,6 +1057,330 @@ def _preprocess_stage2_encoder_override(
 @app.function(
     image=image,
     volumes={VOL_MOUNT: vol},
+    cpu=4,
+    memory=16384,
+    timeout=3600,
+)
+def setup_stage3_fi(max_css10_shards: int = 2) -> dict[str, Any]:
+    """Download open Finnish multi-speaker speech (FLEURS fi_fi + CSS10 Finnish) onto Modal Volume."""
+    import io
+    import pyarrow.parquet as pq
+    import soundfile as sf
+    from huggingface_hub import hf_hub_download
+
+    fi_root = Path(VOL_MOUNT) / "finnish_speech"
+    manifest_p = fi_root / "manifest.jsonl"
+    if manifest_p.is_file():
+        n_lines = sum(1 for ln in manifest_p.read_text(encoding="utf-8").splitlines() if ln.strip())
+        if n_lines >= 1200:
+            print(f"[setup_stage3_fi] Finnish speech already prepared ({n_lines} items), skipping.", flush=True)
+            return {"finnish_root": str(fi_root), "items": n_lines, "skipped": True}
+
+    fi_root.mkdir(parents=True, exist_ok=True)
+    fleurs_dir = fi_root / "fleurs"
+    css_dir = fi_root / "css10"
+    fleurs_dir.mkdir(parents=True, exist_ok=True)
+    css_dir.mkdir(parents=True, exist_ok=True)
+
+    records: list[dict[str, Any]] = []
+
+    # 1. Google FLEURS `fi_fi` (multi-speaker native male & female Finnish!)
+    for split in ("train", "dev"):
+        print(f"[setup_stage3_fi] Downloading google/fleurs fi_fi ({split})...", flush=True)
+        tsv_p = hf_hub_download("google/fleurs", f"data/fi_fi/{split}.tsv", repo_type="dataset")
+        tar_p = hf_hub_download("google/fleurs", f"data/fi_fi/audio/{split}.tar.gz", repo_type="dataset")
+        split_audio_dir = fleurs_dir / split
+        split_audio_dir.mkdir(parents=True, exist_ok=True)
+        if not list(split_audio_dir.rglob("*.wav")):
+            with tarfile.open(tar_p, "r:gz") as tf:
+                tf.extractall(split_audio_dir)
+
+        wav_index = {p.name: p for p in split_audio_dir.rglob("*.wav")}
+        added = 0
+        for row_idx, line in enumerate(Path(tsv_p).read_text(encoding="utf-8", errors="ignore").splitlines()):
+            cols = line.split("\t")
+            if len(cols) < 4:
+                continue
+            utt_id, fname, raw_txt = cols[0].strip(), cols[1].strip(), cols[2].strip()
+            gender_raw = cols[6].strip().lower() if len(cols) >= 7 else "unknown"
+            gender = "male" if "male" in gender_raw and "female" not in gender_raw else ("female" if "female" in gender_raw else "unknown")
+            wp = wav_index.get(fname)
+            if wp is None or not wp.is_file() or not raw_txt:
+                continue
+            try:
+                info = sf.info(wp)
+                dur = float(info.duration)
+            except Exception:
+                continue
+            if dur < 3.2 or dur > 17.0 or len(raw_txt.split()) < 3:
+                continue
+            records.append(
+                {
+                    "id": f"fleurs_{split}_{utt_id}_{row_idx}",
+                    "wav_path": str(wp.resolve()),
+                    "text": raw_txt,
+                    "duration_sec": round(dur, 3),
+                    "speaker_id": f"fleurs_{gender}_{utt_id}",
+                    "gender": gender,
+                    "source": "fleurs",
+                }
+            )
+            added += 1
+        print(f"[setup_stage3_fi] FLEURS {split}: {added} clean Finnish utterances.", flush=True)
+
+    # 2. CSS10 Finnish (`davidguzmanr/CSS10-Multilingual-LJSpeech`, crisp 22.05 kHz studio audiobook Finnish)
+    css_added = 0
+    for shard_i in range(max(1, min(7, max_css10_shards))):
+        fname = f"Finnish/train-{shard_i:05d}-of-00007.parquet"
+        print(f"[setup_stage3_fi] Downloading CSS10 Finnish shard {fname}...", flush=True)
+        pq_p = hf_hub_download("davidguzmanr/CSS10-Multilingual-LJSpeech", fname, repo_type="dataset")
+        table = pq.read_table(pq_p)
+        cols_dict = table.to_pydict()
+        n_rows = len(cols_dict.get("text", []))
+        for r_i in range(n_rows):
+            txt = str(cols_dict.get("normalized_text", cols_dict["text"])[r_i] or "").strip()
+            dur = float(cols_dict.get("duration", [0.0] * n_rows)[r_i] or 0.0)
+            aud_obj = cols_dict["audio"][r_i]
+            if dur < 3.2 or dur > 16.5 or len(txt.split()) < 4 or not isinstance(aud_obj, dict):
+                continue
+            raw_bytes = aud_obj.get("bytes")
+            if not raw_bytes:
+                continue
+            out_wav = css_dir / f"css10_s{shard_i}_{r_i:05d}.wav"
+            if not out_wav.is_file():
+                try:
+                    arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+                    sf.write(out_wav, arr, sr, subtype="PCM_16")
+                    dur = float(len(arr)) / float(max(1, sr))
+                except Exception:
+                    continue
+            records.append(
+                {
+                    "id": f"css10_s{shard_i}_{r_i:05d}",
+                    "wav_path": str(out_wav.resolve()),
+                    "text": txt,
+                    "duration_sec": round(dur, 3),
+                    "speaker_id": "css10_fi_main",
+                    "gender": "male",
+                    "source": "css10",
+                }
+            )
+            css_added += 1
+    print(f"[setup_stage3_fi] CSS10 Finnish: {css_added} clean studio utterances.", flush=True)
+
+    with manifest_p.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    vol.commit()
+    print(f"[setup_stage3_fi] DONE: {len(records)} total Finnish speech utterances -> {manifest_p}", flush=True)
+    return {"finnish_root": str(fi_root), "items": len(records), "css10": css_added, "fleurs": len(records) - css_added}
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=5400,
+)
+def preprocess_stage3_fi(
+    run_name: str = "stage3_fi_xl",
+    config_path: str = "acestep-v15-xl-base",
+    source_run: str = "stage2_xl_super",
+    max_fi_train_pairs: int = 1200,
+) -> dict[str, Any]:
+    """Encode ONLY the new Finnish speech pairs and merge them with Stage 2 shards + encoder cache."""
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.training.dataset_builder_modules.preprocess_context import build_context_latents
+    from acestep.training.dataset_builder_modules.preprocess_encoder import run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_lyrics import encode_lyrics
+    from acestep.training.dataset_builder_modules.preprocess_text import encode_text
+    from daw_instrument.dataset import (
+        discover_finnish_speech_pairs,
+        load_pairs_jsonl,
+        render_pair_audio,
+        save_pairs_jsonl,
+    )
+
+    fi_root = Path(VOL_MOUNT) / "finnish_speech"
+    src_root = Path(VOL_MOUNT) / "tensors" / source_run
+    out_root = Path(VOL_MOUNT) / "tensors" / run_name
+    fi_shared_root = Path(VOL_MOUNT) / "tensors" / "stage3_fi_shared"
+    out_root.mkdir(parents=True, exist_ok=True)
+    fi_shared_root.mkdir(parents=True, exist_ok=True)
+
+    src_manifest_p = src_root / "cache_manifest.json"
+    if not src_manifest_p.is_file():
+        raise RuntimeError(f"Missing {src_manifest_p}. Run Stage 2 preprocess for {source_run} first.")
+    src_manifest = json.loads(src_manifest_p.read_text(encoding="utf-8"))
+
+    # Discover deterministic Finnish pairs (shared across XL & Turbo runs!)
+    fi_tr_jsonl = fi_shared_root / "fi_pairs_train.jsonl"
+    fi_va_jsonl = fi_shared_root / "fi_pairs_val.jsonl"
+    if fi_tr_jsonl.is_file() and fi_va_jsonl.is_file():
+        fi_train = load_pairs_jsonl(fi_tr_jsonl)
+        fi_val = load_pairs_jsonl(fi_va_jsonl)
+    else:
+        fi_train, fi_val = discover_finnish_speech_pairs(fi_root, max_train_pairs=max_fi_train_pairs, seed=42)
+        if not fi_train:
+            raise RuntimeError(f"No Finnish speech pairs found in {fi_root}. Run setup_stage3_fi first.")
+        save_pairs_jsonl(fi_train, fi_tr_jsonl)
+        save_pairs_jsonl(fi_val, fi_va_jsonl)
+
+    # Save combined pairs_train/val JSONL for eval ref lookup
+    tr_all = load_pairs_jsonl(src_root / "pairs_train.jsonl") + fi_train
+    va_all = load_pairs_jsonl(src_root / "pairs_val.jsonl") + fi_val
+    save_pairs_jsonl(tr_all, out_root / "pairs_train.jsonl")
+    save_pairs_jsonl(va_all, out_root / "pairs_val.jsonl")
+
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path=config_path,
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step ({config_path}) init failed: {msg}")
+
+    device = dit.device
+    dtype = dit.dtype
+    model = dit.model
+    vae = dit.vae
+    text_encoder = dit.text_encoder
+    text_tokenizer = dit.text_tokenizer
+    silence_latent = dit.silence_latent.to(device=device, dtype=dtype)
+
+    def _vae_enc(arr_f32: Any) -> torch.Tensor:
+        wav = torch.from_numpy(arr_f32.T).unsqueeze(0).to(device=device, dtype=vae.dtype)
+        with torch.no_grad():
+            lat = dit.tiled_encode(wav, offload_latent_to_cpu=False)
+        if lat.shape[1] == 64 and lat.shape[2] != 64:
+            lat = lat.transpose(1, 2)
+        return lat.to(device=device, dtype=dtype)
+
+    fi_shard_p = fi_shared_root / "fi_vae_shard.pt"
+    fi_enc_p = out_root / f"fi_enc_{config_path}.pt"
+    need_vae = not fi_shard_p.is_file()
+
+    t0 = time.perf_counter()
+    fi_train_tensors: list[dict[str, Any]] = []
+    fi_val_tensors: list[dict[str, Any]] = []
+    fi_enc_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _encode_list(pairs: list[Any], dst_list: list[dict[str, Any]], label: str) -> None:
+        for idx, pair in enumerate(pairs, start=1):
+            target_arr, guide_arr, ref_arr = render_pair_audio(pair, sample_rate=48000)
+            dur_sec = max(1.0, len(target_arr) / 48000.0)
+            ref_lat = None
+            ref_order = None
+            if ref_arr is not None and len(ref_arr) >= 48000:
+                ref_lat = _vae_enc(ref_arr)
+                ref_order = torch.zeros(1, device=device, dtype=torch.long)
+
+            text_prompt = (
+                f"# Instruction\n{pair.instruction}\n\n"
+                f"# Caption\n{pair.caption}\n\n"
+                f"# Metas\n- duration: {int(round(dur_sec))} seconds\n<|endoftext|>"
+            )
+            lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+            with torch.no_grad():
+                text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                enc_hs, enc_mask = run_encoder(
+                    model,
+                    text_hidden_states=text_hs,
+                    text_attention_mask=text_mask,
+                    lyric_hidden_states=lyr_hs,
+                    lyric_attention_mask=lyr_mask,
+                    device=device,
+                    dtype=dtype,
+                    refer_audio_hidden_states_packed=ref_lat,
+                    refer_audio_order_mask=ref_order,
+                )
+            enc_pair = (enc_hs.squeeze(0).to(torch.bfloat16).cpu(), enc_mask.squeeze(0).cpu())
+            fi_enc_map[pair.pair_id] = enc_pair
+
+            if need_vae:
+                t_lat = _vae_enc(target_arr)
+                g_lat = _vae_enc(guide_arr)
+                T = min(t_lat.shape[1], g_lat.shape[1])
+                t_lat, g_lat = t_lat[:, :T, :], g_lat[:, :T, :]
+                with torch.no_grad():
+                    ctx_lat = build_context_latents(silence_latent, T, device, dtype, src_latents=g_lat)
+                dst_list.append(
+                    {
+                        "pair_id": pair.pair_id,
+                        "instrument_code": pair.instrument_code,
+                        "modality": pair.modality,
+                        "target_latents": t_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "context_latents": ctx_lat.squeeze(0).to(torch.bfloat16).cpu(),
+                        "attention_mask": torch.ones(T, dtype=torch.bool),
+                        "encoder_hidden_states": enc_pair[0],
+                        "encoder_attention_mask": enc_pair[1],
+                    }
+                )
+            if idx % 100 == 0 or idx == len(pairs):
+                dt = time.perf_counter() - t0
+                print(f"[preprocess_stage3_fi:{config_path}:{label}] {idx}/{len(pairs)} ({dt:.1f}s)", flush=True)
+
+    _encode_list(fi_train, fi_train_tensors, "train")
+    _encode_list(fi_val, fi_val_tensors, "val")
+
+    if need_vae:
+        torch.save({"train": fi_train_tensors, "val": fi_val_tensors}, fi_shard_p)
+    torch.save(fi_enc_map, fi_enc_p)
+
+    # Merge manifest: all existing Stage 2 shards + new Finnish VAE shard + list of encoder overrides!
+    shards = list(src_manifest.get("shards", []))
+    if str(fi_shard_p) not in shards:
+        shards.append(str(fi_shard_p))
+    enc_overrides: list[str] = []
+    if src_manifest.get("encoder_override"):
+        enc_overrides.append(str(src_manifest["encoder_override"]))
+    for extra in src_manifest.get("encoder_overrides", []):
+        if str(extra) not in enc_overrides:
+            enc_overrides.append(str(extra))
+    enc_overrides.append(str(fi_enc_p))
+
+    (out_root / "cache_manifest.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_name,
+                "config_path": config_path,
+                "shards": shards,
+                "encoder_overrides": enc_overrides,
+                "fi_train_pairs": len(fi_train),
+                "fi_val_pairs": len(fi_val),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    vol.commit()
+    return {
+        "run_name": run_name,
+        "config_path": config_path,
+        "fi_train_pairs": len(fi_train),
+        "fi_val_pairs": len(fi_val),
+        "shards": len(shards),
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+    }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
     gpu="A100-40GB",
     memory=32768,
     timeout=5400,
@@ -1691,6 +2016,7 @@ def _train_lora_core(
     balance_strength: float = 0.75,
     epoch_samples: int = 0,
     seed: int = 42,
+    init_from_adapter: str = "",
 ) -> dict[str, Any]:
     """Train continuous flow-matching PEFT LoRA on frozen 2B or 4B XL ACE-Step 1.5 with family-balanced sampling."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1706,7 +2032,7 @@ def _train_lora_core(
         load_pairs_jsonl,
         summarize_family_distribution,
     )
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model
 
     torch.manual_seed(seed)
     random.seed(seed)
@@ -1792,6 +2118,16 @@ def _train_lora_core(
             "guide_kind": "melody",
             "eval_mode": "mono",
             "guidance_scale": 2.5,
+        }
+        val_refs["voc_fi_spoken"] = {
+            "ref_wav": None,
+            "caption": "solo natural expressive female spoken word voice in finnish, clear crisp native finnish pronunciation, dry studio vocal only, no instruments",
+            "lyrics": "[Spoken Word]\nOlen kukkanen.\nÄlä haista mua, pliis.\nOstithan niitä konvehteja?",
+            "vocal_language": "fi",
+            "instrumental": False,
+            "guide_kind": "melody",
+            "eval_mode": "mono",
+            "guidance_scale": 2.2,
         }
         for code in ("gtr_el_dist", "synth_lead"):
             rw, _ = _extract_ref_wav(code, code)
@@ -1892,10 +2228,17 @@ def _train_lora_core(
             cached = torch.load(shard_p, map_location="cpu", weights_only=False)
             train_data.extend(cached["train"])
             val_data.extend(cached["val"])
-        enc_override_p = manifest.get("encoder_override")
-        if enc_override_p:
-            print(f"[train] Applying model-specific encoder_override from {enc_override_p}...", flush=True)
-            enc_map = torch.load(enc_override_p, map_location="cpu", weights_only=False)
+        enc_override_paths: list[str] = []
+        if manifest.get("encoder_override"):
+            enc_override_paths.append(str(manifest["encoder_override"]))
+        for ep in manifest.get("encoder_overrides", []):
+            if str(ep) not in enc_override_paths:
+                enc_override_paths.append(str(ep))
+        if enc_override_paths:
+            enc_map: dict[str, Any] = {}
+            for ep in enc_override_paths:
+                print(f"[train] Loading model-specific encoder_override from {ep}...", flush=True)
+                enc_map.update(torch.load(ep, map_location="cpu", weights_only=False))
             matched_tr = matched_va = 0
             filtered_tr: list[dict[str, Any]] = []
             filtered_va: list[dict[str, Any]] = []
@@ -1912,7 +2255,7 @@ def _train_lora_core(
                     filtered_va.append(s)
                     matched_va += 1
             print(
-                f"[train] Applied encoder_override: train={matched_tr}/{len(train_data)}, val={matched_va}/{len(val_data)}",
+                f"[train] Applied encoder_override ({len(enc_override_paths)} files): train={matched_tr}/{len(train_data)}, val={matched_va}/{len(val_data)}",
                 flush=True,
             )
             train_data, val_data = filtered_tr, filtered_va
@@ -1965,17 +2308,21 @@ def _train_lora_core(
     else:
         print("[train] epoch_00 baseline eval audio already exists on Volume, skipping re-render.", flush=True)
 
-    # Freeze base model & inject PEFT LoRA into DiT decoder (100% compatible with AceStepHandler.load_lora!)
+    # Freeze base model & inject (or warm-start from) PEFT LoRA into DiT decoder
     model = dit.model
     model.requires_grad_(False)
-    peft_cfg = LoraConfig(
-        r=rank,
-        lora_alpha=alpha,
-        lora_dropout=0.05,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-        bias="none",
-    )
-    model.decoder = get_peft_model(model.decoder, peft_cfg)
+    if init_from_adapter and Path(init_from_adapter).is_dir():
+        print(f"[train] Warm-starting PEFT LoRA from existing adapter: {init_from_adapter}", flush=True)
+        model.decoder = PeftModel.from_pretrained(model.decoder, init_from_adapter, is_trainable=True)
+    else:
+        peft_cfg = LoraConfig(
+            r=rank,
+            lora_alpha=alpha,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            bias="none",
+        )
+        model.decoder = get_peft_model(model.decoder, peft_cfg)
     model.decoder.print_trainable_parameters()
 
     device = dit.device
@@ -2208,6 +2555,7 @@ def train_lora_xl(
     balance_strength: float = 0.75,
     epoch_samples: int = 4800,
     seed: int = 42,
+    init_from_adapter: str = "",
 ) -> dict[str, Any]:
     """Train 4B XL `acestep-v15-xl-base` LoRA on H100 (80 GB VRAM)."""
     return _train_lora_core(
@@ -2224,6 +2572,7 @@ def train_lora_xl(
         balance_strength=balance_strength,
         epoch_samples=epoch_samples,
         seed=seed,
+        init_from_adapter=init_from_adapter,
     )
 
 
@@ -2246,6 +2595,7 @@ def train_lora_turbo(
     balance_strength: float = 0.75,
     epoch_samples: int = 4800,
     seed: int = 42,
+    init_from_adapter: str = "",
 ) -> dict[str, Any]:
     """Train 2B 8-step distilled `acestep-v15-turbo` Super-Instrument LoRA on A100-40GB."""
     return _train_lora_core(
@@ -2262,6 +2612,7 @@ def train_lora_turbo(
         balance_strength=balance_strength,
         epoch_samples=epoch_samples,
         seed=seed,
+        init_from_adapter=init_from_adapter,
     )
 
 
@@ -2314,6 +2665,53 @@ def main(
                 max_pairs_per_class=max_pairs_per_slakh_class,
             )
         )
+    if stage in ("setup_fi", "stage3_xl", "stage3_turbo", "stage3_all"):
+        print("==> Stage 3 (1/3): setup_stage3_fi (FLEURS fi_fi + CSS10 Finnish)", flush=True)
+        print(setup_stage3_fi.remote())
+    if stage in ("preprocess_stage3_xl", "stage3_xl", "stage3_all"):
+        eff_run = "stage3_fi_xl" if run_name == "stage0" else run_name
+        print(f"==> Stage 3 XL (2/3): preprocess_stage3_fi ({eff_run})", flush=True)
+        print(preprocess_stage3_fi.remote(run_name=eff_run, config_path="acestep-v15-xl-base", source_run="stage2_xl_super"))
+    if stage in ("train_stage3_xl", "stage3_xl", "stage3_all"):
+        eff_run = "stage3_fi_xl" if run_name == "stage0" else run_name
+        eff_epochs = 10 if epochs == 20 else epochs
+        eff_lr = 6.0e-5 if lr == 1.5e-4 else lr
+        eff_epoch_samples = 4800 if epoch_samples == 0 else epoch_samples
+        init_p = f"{VOL_MOUNT}/runs/stage2_xl_super/final/adapter"
+        print(f"==> Stage 3 XL (3/3): train_lora_xl ({eff_run}, warm-start={init_p}, epochs={eff_epochs}, lr={eff_lr})", flush=True)
+        res = train_lora_xl.remote(
+            run_name=eff_run,
+            epochs=eff_epochs,
+            lr=eff_lr,
+            rank=48,
+            alpha=96,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+            init_from_adapter=init_p,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
+    if stage in ("preprocess_stage3_turbo", "stage3_turbo", "stage3_all"):
+        eff_run = "stage3_fi_turbo" if run_name == "stage0" else run_name
+        print(f"==> Stage 3 Turbo (2/3): preprocess_stage3_fi ({eff_run})", flush=True)
+        print(preprocess_stage3_fi.remote(run_name=eff_run, config_path="acestep-v15-turbo", source_run="stage2_turbo_super"))
+    if stage in ("train_stage3_turbo", "stage3_turbo", "stage3_all"):
+        eff_run = "stage3_fi_turbo" if run_name == "stage0" else run_name
+        eff_epochs = 10 if epochs == 20 else epochs
+        eff_lr = 8.0e-5 if lr == 1.5e-4 else lr
+        eff_epoch_samples = 4800 if epoch_samples == 0 else epoch_samples
+        init_p = f"{VOL_MOUNT}/runs/stage2_turbo_super/final/adapter"
+        print(f"==> Stage 3 Turbo (3/3): train_lora_turbo ({eff_run}, warm-start={init_p}, epochs={eff_epochs}, lr={eff_lr})", flush=True)
+        res = train_lora_turbo.remote(
+            run_name=eff_run,
+            epochs=eff_epochs,
+            lr=eff_lr,
+            rank=48,
+            alpha=96,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+            init_from_adapter=init_p,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
     if stage in ("setup_turbo", "stage2_turbo"):
         print("==> 2B Turbo (1/3): setup_turbo (ensure acestep-v15-turbo on Volume)", flush=True)
         print(setup_turbo.remote())

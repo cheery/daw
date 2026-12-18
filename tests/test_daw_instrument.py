@@ -685,3 +685,54 @@ def test_persistent_worker_reuse_and_turbo_defaults(tmp_path):
     assert abs(captured[0]["guidance_scale"] - 1.0) < 1e-6
     assert abs(captured[0]["shift"] - 3.0) < 1e-6
     assert res.params["steps"] == 8
+
+
+def test_finnish_speech_f0_notes_and_dataset_discovery(tmp_path):
+    """Verify F0->quantized notes guide synthesis and Finnish speech dataset pairing."""
+    import json
+    from daw_core.store import write_audio_file
+    from daw_instrument.dataset import (
+        discover_finnish_speech_pairs,
+        instrument_family,
+        render_pair_audio,
+    )
+    from daw_instrument.guide_synth import extract_f0_rms, f0_rms_to_quantized_notes
+
+    assert instrument_family("voc_fi_speech") == "finnish_vocal"
+
+    sr = 24000
+    t = np.arange(sr * 4, dtype=np.float32) / float(sr)
+    # 2s @ A3 (220 Hz) + 2s @ D4 (293.66 Hz)
+    sig = np.where(t < 2.0, 0.25 * np.sin(2 * np.pi * 220.0 * t), 0.25 * np.sin(2 * np.pi * 293.66 * t)).astype(np.float32)
+    f0, rms = extract_f0_rms(sig, sr, hop_sec=0.02, fmin=65.0, fmax=500.0)
+    q_notes = f0_rms_to_quantized_notes(f0, rms, hop_sec=0.02)
+    pitches = {n.pitch for n in q_notes}
+    assert 57 in pitches and 62 in pitches  # A3 and D4!
+
+    fi_root = tmp_path / "finnish_speech"
+    fi_root.mkdir()
+    recs = []
+    for i in range(6):
+        wp = fi_root / f"utt_{i}.wav"
+        write_audio_file(wp, np.stack([sig, sig], axis=-1), sr)
+        recs.append({
+            "id": f"u{i}",
+            "wav_path": str(wp),
+            "text": "Kaktus lahjana ja suosikkikonvehtini kadonneet.",
+            "duration_sec": 4.0,
+            "speaker_id": f"spk_{i % 2}",
+            "gender": "male" if i % 2 == 0 else "female",
+            "source": "fleurs" if i < 4 else "css10",
+        })
+    (fi_root / "manifest.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    tr, va = discover_finnish_speech_pairs(fi_root, max_train_pairs=10, val_fraction=0.25, f0_notes_fraction=0.5, seed=7)
+    assert len(tr) >= 3 and len(va) >= 1
+    assert all(p.vocal_language == "fi" and p.instrument_code == "voc_fi_speech" for p in tr + va)
+    # Render both f0 and f0_notes guides cleanly
+    for mode in ("f0", "f0_notes"):
+        p0 = tr[0]
+        p0.guide_mode = mode
+        tgt, g, _ref = render_pair_audio(p0, sample_rate=48000)
+        assert len(tgt) == len(g) and len(g) > 48000 * 3
+        assert float(np.max(np.abs(g))) > 0.05

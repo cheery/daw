@@ -21,6 +21,7 @@ from . import SUPER_INSTRUMENT_INSTRUCTION
 from .guide_synth import (
     GuideNote,
     extract_f0_rms,
+    f0_rms_to_quantized_notes,
     measure_polyphony,
     parse_midi_file,
     render_f0_rms_to_guide,
@@ -792,11 +793,163 @@ _INSTRUMENT_FAMILY_MAP: dict[str, str] = {
 
 
 def instrument_family(instrument_code: str) -> str:
-    """Map an instrument code (e.g. `voc_en`, `gtr_el_dist`, `vn`) to its canonical balancing family."""
+    """Map an instrument code (e.g. `voc_en`, `voc_fi_speech`, `gtr_el_dist`, `vn`) to its canonical balancing family."""
     code = str(instrument_code or "").strip().lower()
+    if code == "voc_fi_speech" or code.startswith("voc_fi"):
+        return "finnish_vocal"
     if code.startswith("voc_"):
         return "vocals"
     return _INSTRUMENT_FAMILY_MAP.get(code, code or "other")
+
+
+def discover_finnish_speech_pairs(
+    finnish_root: Path | str,
+    *,
+    max_train_pairs: int = 1200,
+    val_fraction: float = 0.07,
+    f0_notes_fraction: float = 0.5,
+    seed: int = 42,
+) -> tuple[list[TrainingPair], list[TrainingPair]]:
+    """Build disentangled Finnish speech TrainingPairs from `<finnish_root>/manifest.jsonl`.
+
+    Each line in `manifest.jsonl` has:
+      `{id, wav_path, text, duration_sec, speaker_id, gender, source}`
+    Uses 50% continuous F0 guides and 50% stepped quantized `f0_notes` guides so the LoRA learns
+    both natural Finnish spoken prosody AND discrete Piano Roll Finnish phoneme articulation.
+    """
+    root = Path(finnish_root)
+    manifest_p = root / "manifest.jsonl"
+    if not manifest_p.is_file():
+        return [], []
+
+    rng = random.Random(seed)
+    records: list[dict[str, Any]] = []
+    for raw_line in manifest_p.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        rec = json.loads(raw_line)
+        wav_p = Path(rec["wav_path"])
+        if not wav_p.is_file():
+            continue
+        dur = float(rec.get("duration_sec", 0.0))
+        text = str(rec.get("text", "")).strip()
+        if dur < 3.0 or dur > 18.0 or len(text.split()) < 3:
+            continue
+        records.append(rec)
+
+    if not records:
+        return [], []
+
+    # Group by speaker_id (or source+gender fallback) for clean speaker-disjoint val split & same-speaker refs
+    by_spk: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        spk = str(rec.get("speaker_id") or f"{rec.get('source', 'fi')}_{rec.get('gender', 'unknown')}")
+        by_spk.setdefault(spk, []).append(rec)
+
+    # Split: keep CSS10 + multi-speaker FLEURS balanced; reserve ~val_fraction utterances for val
+    train_recs: list[dict[str, Any]] = []
+    val_recs: list[dict[str, Any]] = []
+    small_spks: list[list[dict[str, Any]]] = []
+    for spk in sorted(by_spk.keys()):
+        items = list(by_spk[spk])
+        rng.shuffle(items)
+        if len(items) >= 4:
+            n_val = max(1, int(round(len(items) * val_fraction)))
+            val_recs.extend(items[:n_val])
+            train_recs.extend(items[n_val:])
+        else:
+            small_spks.append(items)
+    if small_spks:
+        rng.shuffle(small_spks)
+        n_val_spks = max(1, int(round(len(small_spks) * val_fraction))) if len(small_spks) > 1 else 0
+        for g_items in small_spks[:n_val_spks]:
+            val_recs.extend(g_items)
+        for g_items in small_spks[n_val_spks:]:
+            train_recs.extend(g_items)
+
+    # Balance across sources (e.g. ~75% FLEURS multi-speaker + ~25% CSS10 crisp studio) up to max_train_pairs
+    by_src: dict[str, list[dict[str, Any]]] = {}
+    for r in train_recs:
+        by_src.setdefault(str(r.get("source", "fi")), []).append(r)
+    for lst in by_src.values():
+        rng.shuffle(lst)
+
+    selected_train: list[dict[str, Any]] = []
+    if len(by_src) > 1 and max_train_pairs > 0:
+        fleurs_q = by_src.get("fleurs", [])
+        css_q = by_src.get("css10", [])
+        other_q = [r for k, v in by_src.items() if k not in ("fleurs", "css10") for r in v]
+        fleurs_cap = min(len(fleurs_q), int(round(max_train_pairs * 0.72)))
+        css_cap = min(len(css_q), max_train_pairs - fleurs_cap)
+        selected_train = fleurs_q[:fleurs_cap] + css_q[:css_cap] + other_q[: max(0, max_train_pairs - fleurs_cap - css_cap)]
+        # Top up from whichever still has leftovers
+        rem = max_train_pairs - len(selected_train)
+        if rem > 0 and len(fleurs_q) > fleurs_cap:
+            selected_train.extend(fleurs_q[fleurs_cap : fleurs_cap + rem])
+        rem = max_train_pairs - len(selected_train)
+        if rem > 0 and len(css_q) > css_cap:
+            selected_train.extend(css_q[css_cap : css_cap + rem])
+    else:
+        rng.shuffle(train_recs)
+        selected_train = train_recs[:max_train_pairs] if max_train_pairs > 0 else train_recs
+
+    rng.shuffle(val_recs)
+    selected_val = val_recs[: max(20, int(round(max_train_pairs * val_fraction)))]
+
+    # Build lookup by speaker/gender for disjoint reference clips
+    pool_by_spk: dict[str, list[dict[str, Any]]] = {}
+    pool_by_gender: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        spk = str(r.get("speaker_id") or "")
+        if spk:
+            pool_by_spk.setdefault(spk, []).append(r)
+        g = str(r.get("gender", "unknown")).lower()
+        pool_by_gender.setdefault(g, []).append(r)
+
+    def _make_pairs(recs: list[dict[str, Any]], split: str) -> list[TrainingPair]:
+        out: list[TrainingPair] = []
+        for idx, rec in enumerate(recs, start=1):
+            gender = str(rec.get("gender", "unknown")).lower()
+            g_word = "male" if gender == "male" else ("female" if gender == "female" else "natural")
+            caption = (
+                f"solo natural expressive {g_word} spoken word voice in finnish, "
+                "clear crisp native finnish pronunciation, dry studio vocal only, no instruments"
+            )
+            spk = str(rec.get("speaker_id") or "")
+            ref_cands = [c for c in pool_by_spk.get(spk, []) if c["wav_path"] != rec["wav_path"]]
+            if not ref_cands:
+                ref_cands = [c for c in pool_by_gender.get(gender, []) if c["wav_path"] != rec["wav_path"]]
+            ref_rec = rng.choice(ref_cands) if ref_cands else None
+            use_ref = ref_rec is not None and rng.random() < 0.65
+            g_mode = "f0_notes" if rng.random() < f0_notes_fraction else "f0"
+            dur = float(rec["duration_sec"])
+            ref_end = min(8.0, float(ref_rec["duration_sec"])) if (use_ref and ref_rec is not None) else 0.0
+            out.append(
+                TrainingPair(
+                    pair_id=f"fi_{split}_{rec.get('source', 'fi')}_{idx:05d}",
+                    split=split,
+                    piece_id=f"fi_{rec.get('source', 'fi')}_{rec['id']}",
+                    instrument_code="voc_fi_speech",
+                    instrument_name="Finnish speech",
+                    target_audio_path=str(rec["wav_path"]),
+                    target_start_sec=0.0,
+                    target_end_sec=round(min(dur, 16.0), 3),
+                    notes_path="",
+                    modality="both" if use_ref else "caption_only",
+                    caption=caption,
+                    ref_audio_path=str(ref_rec["wav_path"]) if (use_ref and ref_rec is not None) else None,
+                    ref_start_sec=0.0,
+                    ref_end_sec=round(ref_end, 3),
+                    lyrics=f"[Spoken Word]\n{rec['text'].strip()}",
+                    vocal_language="fi",
+                    guide_mode=g_mode,
+                    poly_fraction=0.0,
+                    max_voices=1,
+                )
+            )
+        return out
+
+    return _make_pairs(selected_train, "train"), _make_pairs(selected_val, "val")
 
 
 def classify_slakh_program(
@@ -1266,8 +1419,12 @@ def render_pair_audio(
     dur_sec = float(len(target_seg)) / float(sample_rate)
 
     if pair.guide_mode == "f0":
-        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02)
+        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0 if pair.vocal_language == "fi" else 1400.0)
         guide_seg = render_f0_rms_to_guide(f0, rms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
+    elif pair.guide_mode == "f0_notes":
+        f0, rms = extract_f0_rms(target_seg, sample_rate, hop_sec=0.02, fmin=65.0, fmax=520.0)
+        q_notes = f0_rms_to_quantized_notes(f0, rms, hop_sec=0.02)
+        guide_seg = render_notes_to_guide(q_notes, dur_sec, sample_rate=sample_rate) if q_notes else render_f0_rms_to_guide(f0, rms, hop_sec=0.02, duration_sec=dur_sec, sample_rate=sample_rate)
     else:
         all_notes = load_notes_any(pair.notes_path)
         shifted = [
