@@ -230,7 +230,7 @@ def render_local_xpu_eval(
             inference_steps=steps,
             guidance_scale=guidance_scale,
             use_adg=True,
-            shift=1.0,
+            shift=3.0 if "xl" in config_path.lower() else 1.0,
             seed=seed,
             thinking=False,
         )

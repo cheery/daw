@@ -187,3 +187,17 @@ Kaikki lähteet muunnetaan täsmälleen samaan `(Guide Audio, Disjoint Timbre Re
 .venv/bin/modal volume get daw-instrument-vol runs/stage2_super/final/adapter ./loras/stage2_super
 .venv/bin/modal volume get daw-instrument-vol runs/stage2_super/eval_audio ./loras/stage2_eval_audio
 ```
+
+---
+
+## 9. Vaihe 2 XL (`stage2_xl_super`, 4B) & Ankkurointi (Long-Pass + Prefix-Inpaint)
+
+- **4B XL -malli (`acestep-v15-xl-base`, 256 LoRA-kohdetta, `r=48, a=96`):** Koulutettu Modal H100:lla (20 epokkia, `train_loss=0.3981`, `val_loss=0.4204`, vs. 2B `0.428 / 0.453`). Oobleck VAE -latentit ja `silence_latent.pt` ovat bitti-identtisiä 2B:n kanssa; vain `encoder_hidden_states` esilaskettiin 4B XL -enkooderilla (`xl_enc_cache.pt`).
+- **4B XL -inferenssiasetukset (`adapter.py` / `super_instrument_worker.py`):**
+  - `shift=3.0` automaattisesti `xl`-malleille (virallinen XL-aikataulu).
+  - `lora_scale=0.85` oletuksena 4B XL -lauluraidoilla (säilyttää puhtaamman natiivin suomen kielen ääntämyksen pitäen samalla melodian 87–92 % tarkkuudessa) ja `1.0` soittimilla.
+  - `guidance_scale=2.5` oletuksena, kun `reference_audio` tai `prefix_inpaint` on aktiivinen.
+- **Ankkurointiratkaisu (miksei pelkkä `reference_audio` riitä):**
+  - `reference_audio` kulkee karkean Timbre Encoderin läpi (joka toistaa klipin 30 s:ksi ja poimii satunnaisia siivuja), joten irralliset 8 tahdin klipit vaeltavat syntikkapatchin ja tilan osalta.
+  - **Pitkä yhden ajon renderöinti (32 tahtia ≈ 74 s):** LoRA:n paikallinen `context_latents`-ohjaus yleistyy 16 s treeni-ikkunasta 74 sekuntiin (`< 1,1c` bassovirhe, `94–96 %` pad-sointutarkkuus) ilman yhtään saumaa.
+  - **Prefix-Inpaint-jatkaminen (`task_type="lego"`, `repainting_start = prefix_sec`):** `SuperInstrumentAdapter` liittää nyt automaattisesti raidan edeltävän `context_audio["pre_roll"]`-audion (`<= 5 s`, häviöttömät Oobleck-VAE-latentit, `chunk_mask=0`) ohjausäänen eteen ja leikkaa sen siististi pois tuloksesta (`super_instrument_worker.py`), lukiten tarkan syntikkapatchin, EQ:n ja huonekaiun osiorajojen yli. Opt-out: `params={"prefix_inpaint": False}`.

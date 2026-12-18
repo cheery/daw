@@ -9,6 +9,7 @@ Produces:
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import math
@@ -413,11 +414,23 @@ def normalize_rms(audio: np.ndarray, target_rms: float) -> np.ndarray:
     return np.clip(audio * gain, -0.98, 0.98).astype(np.float32)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     import soundfile as sf  # type: ignore
     import torch  # type: ignore
     from acestep.handler import AceStepHandler  # type: ignore
     from acestep.inference import GenerationConfig, GenerationParams, generate_music  # type: ignore
+    from daw_instrument.adapter import infer_config_path_from_lora
+
+    parser = argparse.ArgumentParser(description="Render Nightdrive Super-Instrument edition")
+    parser.add_argument("--lora", type=str, default=str(REPO_ROOT / "loras" / "stage2_super"))
+    parser.add_argument("--project-name", type=str, default="nightdrive_super_v2")
+    parser.add_argument("--vocal-lora-scale", type=float, default=1.0)
+    parser.add_argument("--inst-lora-scale", type=float, default=1.0)
+    parser.add_argument("--inst-cfg-scale", type=float, default=2.6, help="CFG scale for self-anchored synth follow-up sections")
+    parser.add_argument("--reuse-vocals-from", type=str, default="", help="Optional .daw project path to reuse rendered vocals from")
+    parser.add_argument("--no-self-anchor-instruments", action="store_true", help="Disable self-anchoring synth tracks to their own intro render")
+    args = parser.parse_args(argv)
+    self_anchor_inst = not args.no_self_anchor_instruments
 
     t_all0 = time.perf_counter()
     refs_dir = REPO_ROOT / "projects" / "nightdrive_refs"
@@ -429,11 +442,15 @@ def main() -> int:
         if not p.is_file():
             raise FileNotFoundError(f"Missing extracted nightdrive.ges asset: {p}")
 
-    proj_dir = REPO_ROOT / "projects" / "nightdrive_super_v2.daw"
+    proj_dir = REPO_ROOT / "projects" / f"{args.project_name}.daw"
     if proj_dir.exists():
         shutil.rmtree(proj_dir)
 
-    proj = Project.init(proj_dir, name="Nightdrive v2 (Authentic Timbre Refs)", bpm=BPM, key="Am")
+    lora_dir = str(Path(args.lora).resolve())
+    config_path = infer_config_path_from_lora(lora_dir)
+    eff_shift = 3.0 if "xl" in config_path.lower() else 1.0
+
+    proj = Project.init(proj_dir, name=f"Nightdrive ({args.project_name})", bpm=BPM, key="Am")
     grid = BeatGrid(proj.data.grid, ppq=PPQ, sample_rate=SR)
 
     proj.set_sections([Section(name=sname, start_bar=sb, end_bar=eb) for _sid, sname, sb, eb, _c in SECTION_DEFS])
@@ -442,8 +459,6 @@ def main() -> int:
         TOTAL_BARS + 1,
         [ChordEvent(tick=_bar_beat_tick(b_i, 0.0), symbol=CHORD_NAME[c]) for b_i, c in enumerate(BAR_CHORDS, start=1)],
     )
-
-    lora_dir = str(REPO_ROOT / "loras" / "stage2_super")
 
     track_specs = [
         ("vocals", "Finnish Vocals", "lead_vocal", 1.5, 0.0,
@@ -475,21 +490,21 @@ def main() -> int:
     ]
     proj.edit_symbolic("vocals", 1, TOTAL_BARS + 1, notes=parts["vocals"], lyrics=lyric_events)
 
-    # Load ACE-Step 1.5 + Stage 2 LoRA once on Intel Arc XPU
+    # Load ACE-Step 1.5 (2B or 4B XL) + LoRA once on Intel Arc XPU
     device = "xpu" if (hasattr(torch, "xpu") and torch.xpu.is_available()) else ("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[nightdrive-v2] Initializing ACE-Step 1.5 + {lora_dir} on {device}...", flush=True)
+    print(f"[{args.project_name}] Initializing {config_path} + {lora_dir} (shift={eff_shift}) on {device}...", flush=True)
     acestep_root = str(REPO_ROOT / ".venvs" / "repos" / "ACE-Step-1.5")
     dit = AceStepHandler()
     msg, ok = dit.initialize_service(
         project_root=acestep_root,
-        config_path="acestep-v15-base",
+        config_path=config_path,
         device=device,
         use_flash_attention=False,
         compile_model=False,
     )
     if not ok:
-        raise RuntimeError(f"ACE-Step init failed: {msg}")
-    print(f"[nightdrive-v2] {dit.load_lora(lora_dir)}", flush=True)
+        raise RuntimeError(f"ACE-Step ({config_path}) init failed: {msg}")
+    print(f"[{args.project_name}] {dit.load_lora(lora_dir)}", flush=True)
 
     tmpdir = Path(tempfile.mkdtemp(prefix="daw-nightdrive-v2-"))
     metrics_report: dict[str, Any] = {}
@@ -521,6 +536,9 @@ def main() -> int:
         write_audio_file(guide_wav, guide_arr, SR)
 
         instrumental = vocal_language == "unknown" or lyrics.strip() in ("", "[Instrumental]")
+        desired_scale = args.inst_lora_scale if instrumental else args.vocal_lora_scale
+        if hasattr(dit, "set_lora_scale"):
+            dit.set_lora_scale(float(desired_scale))
         t0 = time.perf_counter()
         params = GenerationParams(
             task_type="lego",
@@ -540,7 +558,7 @@ def main() -> int:
             inference_steps=steps,
             guidance_scale=cfg_scale,
             use_adg=True,
-            shift=1.0,
+            shift=eff_shift,
             seed=seed,
             thinking=False,
         )
@@ -577,13 +595,13 @@ def main() -> int:
         return arr, m
 
     def attach_clip(track_id: str, start_bar: int, end_bar: int, audio: np.ndarray, params: dict[str, Any], seed: int) -> None:
-        sha = proj.store.put_audio(audio, SR, ext="flac")
+        sha, ext = proj.store.put_audio(audio, SR, ext="flac")
         take_id = f"take-{track_id}-{start_bar:02d}-{end_bar:02d}"
         clip_id = f"clip-{track_id}-{start_bar:02d}-{end_bar:02d}"
         proj.data.takes[take_id] = Take(
             id=take_id,
             artifact_sha256=sha,
-            artifact_ext="flac",
+            artifact_ext=ext,
             adapter="builtin_synth" if track_id == "drums" else "super_instrument",
             params=params,
             seed=seed,
@@ -603,71 +621,114 @@ def main() -> int:
     # Store authentic nightdrive.ges timbre anchors directly on tracks
     for tid, ref_p in (("bass", ref_bass), ("pad", ref_pad), ("lead", ref_lead)):
         r_arr, _ = read_audio_file(ref_p, target_sr=SR)
-        r_sha = proj.store.put_audio(r_arr, SR, ext="flac")
+        r_sha, _r_ext = proj.store.put_audio(r_arr, SR, ext="flac")
         tr = proj.data.get_track(tid)
         tr.identity = TrackIdentity(type="audio_anchor", artifact_sha256=r_sha, prompt=tr.identity.prompt)
 
-    # ── A. FINNISH VOCALS (Chorus 1 anchor -> locks SAME singer across all 7 spacious vocal sections!) ──
+    # ── A. FINNISH VOCALS (reuse existing .daw project if provided, else Chorus 1 anchor) ──
     voc_cap = proj.data.get_track("vocals").identity.prompt or ""
-    print("\n=== Rendering Finnish Vocals (Spacious 64-bar structure + Chorus 1 voice anchor) ===", flush=True)
-    best_c1, best_c1_m, best_c1_seed = None, None, 709
-    for cand_seed in (709, 701):
-        aud, m = render_super_section(
-            "vocals", "chorus1", 21, 29,
-            caption=voc_cap, ref_wav=None, lyrics=VOCAL_LYRICS_BY_SECTION["chorus1"],
-            vocal_language="fi", cfg_scale=2.5, steps=48, seed=cand_seed, eval_mode="mono",
-        )
-        score = m.get("within_1_semitone", 0.0) - 0.0005 * m.get("median_cents_err", 0.0)
-        if best_c1_m is None or score > (best_c1_m.get("within_1_semitone", 0.0) - 0.0005 * best_c1_m.get("median_cents_err", 0.0)):
-            best_c1, best_c1_m, best_c1_seed = aud, m, cand_seed
-        if m.get("within_1_semitone", 0.0) >= 0.88 and m.get("median_cents_err", 999.0) < 20.0:
-            break
+    if args.reuse_vocals_from:
+        import ast as _ast
+        src_proj = Project.open(Path(args.reuse_vocals_from))
+        src_voc = src_proj.data.get_track("vocals")
+        print(f"\n=== Reusing Finnish Vocals from {args.reuse_vocals_from} ({len(src_voc.clips)} clips) ===", flush=True)
 
-    assert best_c1 is not None and best_c1_m is not None
-    best_c1 = normalize_rms(best_c1, 0.16)
-    attach_clip("vocals", 21, 29, best_c1, {"caption": voc_cap, "lora_path": lora_dir, **best_c1_m}, best_c1_seed)
-    place_in_full("vocals", 21, 29, best_c1)
-    metrics_report["vocals_chorus1"] = best_c1_m
+        def _unpack_sha(raw_val: Any, default_ext: str = "flac") -> tuple[str, str]:
+            if isinstance(raw_val, (list, tuple)):
+                return str(raw_val[0]), str(raw_val[1]) if len(raw_val) > 1 else default_ext
+            s = str(raw_val).strip()
+            if s.startswith(("[", "(")):
+                parsed = _ast.literal_eval(s)
+                return str(parsed[0]), str(parsed[1]) if len(parsed) > 1 else default_ext
+            return s, default_ext
 
-    voc_ref_wav = tmpdir / "vocal_anchor_ref.wav"
-    sf.write(voc_ref_wav, best_c1[: 8 * SR], SR, subtype="PCM_24")
-    anchor_sha = proj.store.put_audio(best_c1[: 8 * SR], SR, ext="flac")
-    proj.data.get_track("vocals").identity = TrackIdentity(
-        type="audio_anchor", artifact_sha256=anchor_sha, anchor_range_bars=(21, 25), prompt=voc_cap
-    )
-
-    for sec_id, _sname, sb, eb, _ch in SECTION_DEFS:
-        if sec_id not in VOCAL_LYRICS_BY_SECTION or sec_id == "chorus1":
-            continue
-        best_aud, best_m, best_s = None, None, 800 + sb
-        for attempt in range(2):
-            seed = 800 + sb + attempt * 37
-            aud, m = render_super_section(
-                "vocals", sec_id, sb, eb,
-                caption=voc_cap, ref_wav=voc_ref_wav, lyrics=VOCAL_LYRICS_BY_SECTION[sec_id],
-                vocal_language="fi", cfg_scale=2.5, steps=48, seed=seed, eval_mode="mono",
+        for clip in src_voc.clips:
+            tk = src_proj.data.takes[clip.active_take_id]
+            sha_str, ext_str = _unpack_sha(tk.artifact_sha256, tk.artifact_ext)
+            aud, _ = src_proj.store.get_audio(sha_str, ext=ext_str)
+            attach_clip("vocals", clip.start_bar, clip.end_bar, aud, dict(tk.params), tk.seed)
+            place_in_full("vocals", clip.start_bar, clip.end_bar, aud)
+        if src_voc.identity and src_voc.identity.artifact_sha256:
+            anc_sha_in, anc_ext_in = _unpack_sha(src_voc.identity.artifact_sha256, "flac")
+            anc_aud, _ = src_proj.store.get_audio(anc_sha_in, ext=anc_ext_in)
+            anc_sha, _ = proj.store.put_audio(anc_aud, SR, ext="flac")
+            proj.data.get_track("vocals").identity = TrackIdentity(
+                type="audio_anchor",
+                artifact_sha256=anc_sha,
+                anchor_range_bars=src_voc.identity.anchor_range_bars,
+                prompt=src_voc.identity.prompt or voc_cap,
             )
-            if best_m is None or m.get("within_1_semitone", 0.0) > best_m.get("within_1_semitone", 0.0):
-                best_aud, best_m, best_s = aud, m, seed
-            if m.get("within_1_semitone", 0.0) >= 0.80:
+        src_rep_path = Path(args.reuse_vocals_from) / "bounces" / "render_report.json"
+        if src_rep_path.is_file():
+            src_rep = json.loads(src_rep_path.read_text(encoding="utf-8"))
+            for k, v in src_rep.get("sections", {}).items():
+                if k.startswith("vocals_"):
+                    metrics_report[k] = v
+    else:
+        print("\n=== Rendering Finnish Vocals (Spacious 64-bar structure + Chorus 1 voice anchor) ===", flush=True)
+        best_c1, best_c1_m, best_c1_seed = None, None, 709
+        for cand_seed in (709, 701):
+            aud, m = render_super_section(
+                "vocals", "chorus1", 21, 29,
+                caption=voc_cap, ref_wav=None, lyrics=VOCAL_LYRICS_BY_SECTION["chorus1"],
+                vocal_language="fi", cfg_scale=2.5, steps=48, seed=cand_seed, eval_mode="mono",
+            )
+            score = m.get("within_1_semitone", 0.0) - 0.0005 * m.get("median_cents_err", 0.0)
+            if best_c1_m is None or score > (best_c1_m.get("within_1_semitone", 0.0) - 0.0005 * best_c1_m.get("median_cents_err", 0.0)):
+                best_c1, best_c1_m, best_c1_seed = aud, m, cand_seed
+            if m.get("within_1_semitone", 0.0) >= 0.88 and m.get("median_cents_err", 999.0) < 20.0:
                 break
-        assert best_aud is not None and best_m is not None
-        best_aud = normalize_rms(best_aud, 0.15 if sec_id == "bridge" else 0.16)
-        attach_clip("vocals", sb, eb, best_aud, {"caption": voc_cap, "lora_path": lora_dir, "ref_anchor": True, **best_m}, best_s)
-        place_in_full("vocals", sb, eb, best_aud)
-        metrics_report[f"vocals_{sec_id}"] = best_m
 
-    # ── B. NIGHTDRIVE OCTAVE BASS (authentic `ref_nightdrive_bass_8s.wav` + octave-flip guard!) ──
-    print("\n=== Rendering Nightdrive Octave Bass (using authentic nightdrive.ges bass ref) ===", flush=True)
+        assert best_c1 is not None and best_c1_m is not None
+        best_c1 = normalize_rms(best_c1, 0.16)
+        attach_clip("vocals", 21, 29, best_c1, {"caption": voc_cap, "lora_path": lora_dir, **best_c1_m}, best_c1_seed)
+        place_in_full("vocals", 21, 29, best_c1)
+        metrics_report["vocals_chorus1"] = best_c1_m
+
+        voc_ref_wav = tmpdir / "vocal_anchor_ref.wav"
+        sf.write(voc_ref_wav, best_c1[: 8 * SR], SR, subtype="PCM_24")
+        anchor_sha, _ = proj.store.put_audio(best_c1[: 8 * SR], SR, ext="flac")
+        proj.data.get_track("vocals").identity = TrackIdentity(
+            type="audio_anchor", artifact_sha256=anchor_sha, anchor_range_bars=(21, 25), prompt=voc_cap
+        )
+
+        for sec_id, _sname, sb, eb, _ch in SECTION_DEFS:
+            if sec_id not in VOCAL_LYRICS_BY_SECTION or sec_id == "chorus1":
+                continue
+            best_aud, best_m, best_s = None, None, 800 + sb
+            for attempt in range(2):
+                seed = 800 + sb + attempt * 37
+                aud, m = render_super_section(
+                    "vocals", sec_id, sb, eb,
+                    caption=voc_cap, ref_wav=voc_ref_wav, lyrics=VOCAL_LYRICS_BY_SECTION[sec_id],
+                    vocal_language="fi", cfg_scale=2.5, steps=48, seed=seed, eval_mode="mono",
+                )
+                if best_m is None or m.get("within_1_semitone", 0.0) > best_m.get("within_1_semitone", 0.0):
+                    best_aud, best_m, best_s = aud, m, seed
+                if m.get("within_1_semitone", 0.0) >= 0.80:
+                    break
+            assert best_aud is not None and best_m is not None
+            best_aud = normalize_rms(best_aud, 0.15 if sec_id == "bridge" else 0.16)
+            attach_clip("vocals", sb, eb, best_aud, {"caption": voc_cap, "lora_path": lora_dir, "ref_anchor": True, **best_m}, best_s)
+            place_in_full("vocals", sb, eb, best_aud)
+            metrics_report[f"vocals_{sec_id}"] = best_m
+
+    # ── B. NIGHTDRIVE OCTAVE BASS (self-anchored on Intro 4B XL render + octave-flip guard!) ──
+    print(f"\n=== Rendering Nightdrive Octave Bass (self_anchor={self_anchor_inst}, cfg={args.inst_cfg_scale}) ===", flush=True)
     bass_cap = proj.data.get_track("bass").identity.prompt or ""
+    bass_anchor_wav: Path | None = None
     for sec_id, _sname, sb, eb, _ch in SECTION_DEFS:
         eff_sb, eff_eb, eff_id = (49, 53, "bridge_in") if sec_id == "bridge" else (sb, eb, sec_id)
+        is_anchor_sec = self_anchor_inst and bass_anchor_wav is None
+        cur_ref = ref_bass if is_anchor_sec or not self_anchor_inst else bass_anchor_wav
+        cur_cfg = 2.0 if is_anchor_sec or not self_anchor_inst else float(args.inst_cfg_scale)
+        max_attempts = 2 if is_anchor_sec else 3
         best_aud, best_m, best_s = None, None, 300 + eff_sb
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             seed = 300 + eff_sb + attempt * 29
             aud, m = render_super_section(
                 "bass", eff_id, eff_sb, eff_eb,
-                caption=bass_cap, ref_wav=ref_bass, cfg_scale=2.0, steps=40, seed=seed, eval_mode="bass",
+                caption=bass_cap, ref_wav=cur_ref, cfg_scale=cur_cfg, steps=40, seed=seed, eval_mode="bass",
             )
             # Prefer exact octave (median_cents < 150) and high within_1_semitone
             def _bass_score(mm: dict[str, float]) -> float:
@@ -680,33 +741,79 @@ def main() -> int:
                 break
         assert best_aud is not None and best_m is not None
         best_aud = normalize_rms(best_aud, 0.19)
-        attach_clip("bass", eff_sb, eff_eb, best_aud, {"caption": bass_cap, "lora_path": lora_dir, "ref": ref_bass.name, **best_m}, best_s)
+        if is_anchor_sec:
+            bass_anchor_wav = tmpdir / "bass_anchor_ref.wav"
+            sf.write(bass_anchor_wav, best_aud[: 8 * SR], SR, subtype="PCM_24")
+            b_sha, _ = proj.store.put_audio(best_aud[: 8 * SR], SR, ext="flac")
+            proj.data.get_track("bass").identity = TrackIdentity(
+                type="audio_anchor", artifact_sha256=b_sha, anchor_range_bars=(eff_sb, eff_eb), prompt=bass_cap
+            )
+            print(f"  [bass] 🔒 Locked 8s self-anchor from {eff_id} (bars {eff_sb}..{eff_eb})", flush=True)
+        attach_clip(
+            "bass", eff_sb, eff_eb, best_aud,
+            {"caption": bass_cap, "lora_path": lora_dir, "ref": cur_ref.name if cur_ref else "", "self_anchored": not is_anchor_sec and self_anchor_inst, **best_m},
+            best_s,
+        )
         place_in_full("bass", eff_sb, eff_eb, best_aud)
         metrics_report[f"bass_{eff_id}"] = best_m
 
-    # ── C. NIGHTDRIVE DARK SYNTH PAD (authentic `ref_nightdrive_pad_8s.wav`!) ──
-    print("\n=== Rendering Nightdrive Dark Synth Pad (using authentic nightdrive.ges pad ref) ===", flush=True)
+    # ── C. NIGHTDRIVE DARK SYNTH PAD (self-anchored on Intro render!) ──
+    print(f"\n=== Rendering Nightdrive Dark Synth Pad (self_anchor={self_anchor_inst}, cfg={args.inst_cfg_scale}) ===", flush=True)
     pad_cap = proj.data.get_track("pad").identity.prompt or ""
+    pad_anchor_wav: Path | None = None
     for sec_id, _sname, sb, eb, _ch in SECTION_DEFS:
+        is_anchor_sec = self_anchor_inst and pad_anchor_wav is None
+        cur_ref = ref_pad if is_anchor_sec or not self_anchor_inst else pad_anchor_wav
+        cur_cfg = 2.0 if is_anchor_sec or not self_anchor_inst else float(args.inst_cfg_scale)
         aud, m = render_super_section(
             "pad", sec_id, sb, eb,
-            caption=pad_cap, ref_wav=ref_pad, cfg_scale=2.0, steps=40, seed=400 + sb, eval_mode="poly",
+            caption=pad_cap, ref_wav=cur_ref, cfg_scale=cur_cfg, steps=40, seed=400 + sb, eval_mode="poly",
         )
         aud = normalize_rms(aud, 0.14)
-        attach_clip("pad", sb, eb, aud, {"caption": pad_cap, "lora_path": lora_dir, "ref": ref_pad.name, **m}, 400 + sb)
+        if is_anchor_sec:
+            pad_anchor_wav = tmpdir / "pad_anchor_ref.wav"
+            sf.write(pad_anchor_wav, aud[: 8 * SR], SR, subtype="PCM_24")
+            p_sha, _ = proj.store.put_audio(aud[: 8 * SR], SR, ext="flac")
+            proj.data.get_track("pad").identity = TrackIdentity(
+                type="audio_anchor", artifact_sha256=p_sha, anchor_range_bars=(sb, eb), prompt=pad_cap
+            )
+            print(f"  [pad] 🔒 Locked 8s self-anchor from {sec_id} (bars {sb}..{eb})", flush=True)
+        attach_clip(
+            "pad", sb, eb, aud,
+            {"caption": pad_cap, "lora_path": lora_dir, "ref": cur_ref.name if cur_ref else "", "self_anchored": not is_anchor_sec and self_anchor_inst, **m},
+            400 + sb,
+        )
         place_in_full("pad", sb, eb, aud)
         metrics_report[f"pad_{sec_id}"] = m
 
-    # ── D. NIGHTDRIVE SYNTH LEAD (authentic `ref_nightdrive_lead_8s.wav`!) ──
-    print("\n=== Rendering Nightdrive Synth Lead (using authentic nightdrive.ges lead ref) ===", flush=True)
+    # ── D. NIGHTDRIVE SYNTH LEAD (self-anchored on Intro render + octave guard!) ──
+    print(f"\n=== Rendering Nightdrive Synth Lead (self_anchor={self_anchor_inst}, cfg={args.inst_cfg_scale}) ===", flush=True)
     lead_cap = proj.data.get_track("lead").identity.prompt or ""
+    lead_anchor_wav: Path | None = None
     for sec_id, _sname, sb, eb, _ch in SECTION_DEFS:
         if sec_id not in ("intro", "chorus1", "chorus2", "outro"):
             continue
-        aud, m = render_super_section(
-            "lead", sec_id, sb, eb,
-            caption=lead_cap, ref_wav=ref_lead, cfg_scale=2.0, steps=40, seed=600 + sb, eval_mode="mono",
-        )
+        is_anchor_sec = self_anchor_inst and lead_anchor_wav is None
+        cur_ref = ref_lead if is_anchor_sec or not self_anchor_inst else lead_anchor_wav
+        cur_cfg = 2.0 if is_anchor_sec or not self_anchor_inst else float(args.inst_cfg_scale)
+        max_attempts = 1 if is_anchor_sec else 2
+        best_aud, best_m, best_s = None, None, 600 + sb
+        for attempt in range(max_attempts):
+            seed = 600 + sb + attempt * 31
+            aud, m = render_super_section(
+                "lead", sec_id, sb, eb,
+                caption=lead_cap, ref_wav=cur_ref, cfg_scale=cur_cfg, steps=40, seed=seed, eval_mode="mono",
+            )
+            def _lead_score(mm: dict[str, float]) -> float:
+                oct_ok = 1.0 if mm.get("median_cents_err", 999.0) < 150.0 else 0.0
+                return oct_ok + mm.get("oct_fold", 0.0) + 0.5 * mm.get("within_1_semitone", 0.0)
+
+            if best_m is None or _lead_score(m) > _lead_score(best_m):
+                best_aud, best_m, best_s = aud, m, seed
+            if m.get("median_cents_err", 999.0) < 120.0 and m.get("oct_fold", 0.0) >= 0.85:
+                break
+        assert best_aud is not None and best_m is not None
+        aud, m = best_aud, best_m
         # Soft-gate strictly silent guide bars with generous 0.65s release tail
         s0_t = grid.bar_to_tick(sb)
         s1_t = grid.bar_to_tick(eb)
@@ -720,7 +827,19 @@ def main() -> int:
         k = max(1, int(0.06 * SR))
         gate = np.convolve(gate, np.ones(k, dtype=np.float32) / float(k), mode="same")
         aud = normalize_rms(aud * gate[:, None], 0.13)
-        attach_clip("lead", sb, eb, aud, {"caption": lead_cap, "lora_path": lora_dir, "ref": ref_lead.name, **m}, 600 + sb)
+        if is_anchor_sec:
+            lead_anchor_wav = tmpdir / "lead_anchor_ref.wav"
+            sf.write(lead_anchor_wav, aud[: 8 * SR], SR, subtype="PCM_24")
+            l_sha, _ = proj.store.put_audio(aud[: 8 * SR], SR, ext="flac")
+            proj.data.get_track("lead").identity = TrackIdentity(
+                type="audio_anchor", artifact_sha256=l_sha, anchor_range_bars=(sb, eb), prompt=lead_cap
+            )
+            print(f"  [lead] 🔒 Locked 8s self-anchor from {sec_id} (bars {sb}..{eb})", flush=True)
+        attach_clip(
+            "lead", sb, eb, aud,
+            {"caption": lead_cap, "lora_path": lora_dir, "ref": cur_ref.name if cur_ref else "", "self_anchored": not is_anchor_sec and self_anchor_inst, **m},
+            best_s,
+        )
         place_in_full("lead", sb, eb, aud)
         metrics_report[f"lead_{sec_id}"] = m
 
@@ -773,12 +892,16 @@ def main() -> int:
 
     bounces_dir = proj_dir / "bounces"
     bounces_dir.mkdir(parents=True, exist_ok=True)
-    master_flac = bounces_dir / "nightdrive_super_v2_master.flac"
-    master_wav = bounces_dir / "nightdrive_super_v2_master.wav"
+    master_flac = bounces_dir / f"{args.project_name}_master.flac"
+    master_wav = bounces_dir / f"{args.project_name}_master.wav"
     write_audio_file(master_flac, mix, SR)
     write_audio_file(master_wav, mix, SR)
-    write_audio_file(bounces_dir / "nightdrive_v2_vocals_only.flac", voc_fx * outro_env, SR)
-    write_audio_file(bounces_dir / "nightdrive_v2_instrumental.flac", (0.88 * bass_fx + 0.72 * pad_fx + 0.62 * lead_fx + 0.72 * drums_full) * outro_env, SR)
+    write_audio_file(bounces_dir / f"{args.project_name}_vocals_only.flac", voc_fx * outro_env, SR)
+    write_audio_file(
+        bounces_dir / f"{args.project_name}_instrumental.flac",
+        (0.88 * bass_fx + 0.72 * pad_fx + 0.62 * lead_fx + 0.72 * drums_full) * outro_env,
+        SR,
+    )
 
     report = {
         "project": str(proj_dir),

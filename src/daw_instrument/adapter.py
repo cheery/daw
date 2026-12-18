@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from daw_core.grid import BeatGrid
 from daw_core.protocols import GenerateRequest, RenderResult
 from daw_core.store import read_audio_file, write_audio_file
@@ -72,6 +74,44 @@ def resolve_super_instrument_python(explicit: Path | str | None = None) -> Path:
     return Path(sys.executable)
 
 
+def prepare_prefix_composite(
+    guide_audio: np.ndarray,
+    prefix_path: Path | str | None,
+    *,
+    sample_rate: int,
+    max_prefix_sec: float = 5.0,
+    take_tail: bool = True,
+    min_rms: float = 0.002,
+    min_prefix_sec: float = 0.5,
+) -> tuple[np.ndarray, int, float]:
+    """Optionally prepend a lossless real-audio prefix for `lego` Prefix-Inpaint continuation.
+
+    Returns `(composite_audio, prefix_samples, prefix_duration_sec)`. When `prefix_path`
+    is missing, silent, or shorter than `min_prefix_sec`, returns `(guide_audio, 0, 0.0)`.
+    """
+    if not prefix_path:
+        return guide_audio, 0, 0.0
+    p = Path(prefix_path)
+    if not p.is_file():
+        return guide_audio, 0, 0.0
+    try:
+        prefix_arr, _ = read_audio_file(p, target_sr=sample_rate)
+    except Exception:
+        return guide_audio, 0, 0.0
+    if prefix_arr.ndim == 1:
+        prefix_arr = np.stack([prefix_arr, prefix_arr], axis=-1)
+    max_n = int(round(max(0.0, float(max_prefix_sec)) * sample_rate))
+    if max_n > 0 and len(prefix_arr) > max_n:
+        prefix_arr = prefix_arr[-max_n:] if take_tail else prefix_arr[:max_n]
+    if len(prefix_arr) < int(round(min_prefix_sec * sample_rate)):
+        return guide_audio, 0, 0.0
+    rms = float(np.sqrt(np.mean(prefix_arr.astype(np.float64) ** 2)))
+    if rms < min_rms:
+        return guide_audio, 0, 0.0
+    composite = np.concatenate([prefix_arr.astype(np.float32), guide_audio.astype(np.float32)], axis=0)
+    return composite, int(len(prefix_arr)), float(len(prefix_arr)) / float(sample_rate)
+
+
 class SuperInstrumentAdapter:
     """Two-input neural instrument: Input 1 (timbre ref + caption) + Input 2 (MIDI/Piano Roll + lyrics)."""
 
@@ -125,12 +165,52 @@ class SuperInstrumentAdapter:
         caption = str(req.params.get("caption") or req.identity.prompt or f"solo expressive {req.role}")
         lyrics_text = str(req.params.get("lyrics") or " ".join(l.text for l in req.lyrics)).strip()
         vocal_language = str(req.params.get("vocal_language", "fi" if lyrics_text else "unknown"))
+        cfg_path = str(req.params.get("config_path") or infer_config_path_from_lora(lora_path))
+        is_xl = "xl" in cfg_path.lower()
+
+        # Prefix-Inpaint continuation: prepend lossless real audio from pre_roll (or anchor if requested)
+        # so ACE-Step `lego` locks exact synth patch / EQ / room acoustics across bar boundaries.
+        use_prefix = bool(req.params.get("prefix_inpaint", True))
+        prefix_source: Path | str | None = None
+        prefix_take_tail = True
+        if use_prefix:
+            if req.params.get("prefix_audio"):
+                prefix_source = str(req.params["prefix_audio"])
+                prefix_take_tail = bool(req.params.get("prefix_take_tail", True))
+            elif "pre_roll" in req.context_audio:
+                prefix_source = req.context_audio["pre_roll"]
+                prefix_take_tail = True
+            elif req.params.get("prefix_from_anchor", False) and ref_audio:
+                prefix_source = ref_audio
+                prefix_take_tail = False
+
+        composite_guide, prefix_samples, prefix_sec = prepare_prefix_composite(
+            guide_audio,
+            prefix_source,
+            sample_rate=req.sample_rate,
+            max_prefix_sec=float(req.params.get("prefix_max_sec", 5.0)),
+            take_tail=prefix_take_tail,
+        )
+
+        # Smart defaults validated on 4B XL: 0.85 LoRA scale preserves cleaner native vocal prosody
+        # while 1.0 keeps instruments locked; 2.5 CFG tightens timbre adherence when anchored.
+        default_lora_scale = 0.85 if (is_xl and lyrics_text) else 1.0
+        default_cfg = 2.5 if (ref_audio or prefix_samples > 0) else 2.0
+
+        bpm_val = 120.0
+        for te in sorted(req.grid.tempo_events, key=lambda e: e.tick):
+            if te.tick <= offset_tick:
+                bpm_val = float(te.bpm)
+            else:
+                break
+        if req.grid.tempo_events and offset_tick < min(e.tick for e in req.grid.tempo_events):
+            bpm_val = float(req.grid.tempo_events[0].bpm)
 
         with tempfile.TemporaryDirectory(prefix="daw-super-inst-") as tmpdir:
             tmp = Path(tmpdir)
             guide_wav = tmp / "guide.wav"
             out_wav = tmp / "output.wav"
-            write_audio_file(guide_wav, guide_audio, req.sample_rate)
+            write_audio_file(guide_wav, composite_guide, req.sample_rate)
 
             spec = WorkerSpec(
                 name="super_instrument",
@@ -138,21 +218,26 @@ class SuperInstrumentAdapter:
                 requires_gpu=str(req.params.get("device", "auto")) != "cpu",
                 estimated_vram_gb=10.0,
             )
-            cfg_path = str(req.params.get("config_path") or infer_config_path_from_lora(lora_path))
             payload: dict[str, Any] = {
                 "guide_audio_path": str(guide_wav),
                 "output_path": str(out_wav),
                 "reference_audio_path": str(ref_audio) if ref_audio else None,
+                "repainting_start": float(prefix_sec),
+                "repainting_end": float(prefix_sec + duration_sec),
+                "prefix_samples": int(prefix_samples),
+                "target_samples": int(req.duration_samples),
                 "lora_path": str(lora_path) if lora_path else None,
-                "lora_scale": float(req.params.get("lora_scale", 1.0)),
+                "lora_scale": float(req.params.get("lora_scale", default_lora_scale)),
                 "instruction": str(req.params.get("instruction", SUPER_INSTRUMENT_INSTRUCTION)),
                 "caption": caption,
                 "lyrics": lyrics_text or "[Instrumental]",
                 "vocal_language": vocal_language,
+                "bpm": int(round(bpm_val)),
+                "keyscale": str(req.params.get("keyscale") or req.grid.key or ""),
                 "config_path": cfg_path,
                 "device": str(req.params.get("device", "auto")),
                 "steps": int(req.params.get("steps", 40)),
-                "guidance_scale": float(req.params.get("guidance_scale", 2.0)),
+                "guidance_scale": float(req.params.get("guidance_scale", default_cfg)),
                 "seed": seed,
             }
             resp = self.worker_manager.run_once(spec, payload)
@@ -164,6 +249,10 @@ class SuperInstrumentAdapter:
                 params={
                     "backend": "ace_step",
                     "lora_path": payload["lora_path"],
+                    "lora_scale": payload["lora_scale"],
+                    "guidance_scale": payload["guidance_scale"],
+                    "prefix_inpaint": prefix_samples > 0,
+                    "prefix_sec": round(prefix_sec, 3),
                     "caption": caption,
                     "notes_count": len(guide_notes),
                 },

@@ -502,3 +502,106 @@ def test_infer_config_path_from_lora(tmp_path):
     assert infer_config_path_from_lora(d2) == "acestep-v15-base"
     assert infer_config_path_from_lora(d4) == "acestep-v15-xl-base"
     assert infer_config_path_from_lora(None) == "acestep-v15-base"
+
+
+def test_prefix_inpaint_composite_and_adapter_wiring(tmp_path):
+    import json
+    import sys
+    from daw_core import Grid, LyricEvent, NoteEvent, TrackIdentity
+    from daw_core.protocols import GenerateRequest
+    from daw_instrument.adapter import SuperInstrumentAdapter, prepare_prefix_composite
+
+    sr = 48000
+    t = np.arange(sr * 6, dtype=np.float32) / float(sr)
+    tone = np.stack([0.2 * np.sin(2.0 * np.pi * 220.0 * t), 0.2 * np.sin(2.0 * np.pi * 220.0 * t)], axis=-1)
+    silent = np.zeros((sr * 2, 2), dtype=np.float32)
+    guide = np.zeros((sr * 4, 2), dtype=np.float32)
+
+    pre_wav = tmp_path / "pre_roll.wav"
+    sil_wav = tmp_path / "silent.wav"
+    write_audio_file(pre_wav, tone, sr)
+    write_audio_file(sil_wav, silent, sr)
+
+    # Non-silent pre_roll caps to max_prefix_sec=3.0 (tail) and prepends cleanly
+    comp, p_n, p_sec = prepare_prefix_composite(guide, pre_wav, sample_rate=sr, max_prefix_sec=3.0, take_tail=True)
+    assert p_n == sr * 3
+    assert abs(p_sec - 3.0) < 1e-4
+    assert len(comp) == sr * 7
+
+    # Silent prefix is ignored
+    comp_s, p_ns, p_secs = prepare_prefix_composite(guide, sil_wav, sample_rate=sr, max_prefix_sec=3.0)
+    assert p_ns == 0 and p_secs == 0.0 and len(comp_s) == len(guide)
+
+    # Mock WorkerManager to inspect exact JSON payload for 4B XL vocals with pre_roll
+    xl_lora = tmp_path / "xl_lora"
+    xl_lora.mkdir()
+    (xl_lora / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "/checkpoints/acestep-v15-xl-base"}), encoding="utf-8"
+    )
+    captured: list[dict] = []
+
+    class _FakeWM:
+        def run_once(self, spec, payload):
+            captured.append(dict(payload))
+            out_p = Path(payload["output_path"])
+            write_audio_file(out_p, np.zeros((payload["target_samples"], 2), dtype=np.float32), sr)
+            return {"ok": True, "audio_path": str(out_p), "metadata": {"mock": True}}
+
+    adapter = SuperInstrumentAdapter(
+        worker_manager=_FakeWM(),  # type: ignore[arg-type]
+        python_executable=Path(sys.executable),
+        default_lora_path=xl_lora,
+    )
+    req = GenerateRequest(
+        track_id="vocals",
+        role="lead_vocal",
+        start_bar=5,
+        end_bar=7,
+        duration_samples=sr * 4,
+        sample_rate=sr,
+        grid=Grid(key="Am", tempo_events=[TempoEvent(tick=0, bpm=120.0)]),
+        ppq=480,
+        notes=[NoteEvent(id="n1", start_tick=4 * 1920, duration_ticks=960, pitch=69, velocity=96)],
+        chords=[],
+        lyrics=[LyricEvent(start_tick=4 * 1920, text="laulan yön yli")],
+        identity=TrackIdentity(type="prompt", prompt="solo finnish female vocals"),
+        context_audio={"pre_roll": pre_wav, "anchor": pre_wav},
+        params={"prefix_max_sec": 2.5},
+        seed=77,
+    )
+    res = adapter.generate(req)
+    assert len(captured) == 1
+    pl = captured[0]
+    assert pl["config_path"] == "acestep-v15-xl-base"
+    assert abs(pl["lora_scale"] - 0.85) < 1e-6       # 4B XL vocal default!
+    assert abs(pl["guidance_scale"] - 2.5) < 1e-6    # Anchored default!
+    assert pl["prefix_samples"] == int(round(2.5 * sr))
+    assert abs(pl["repainting_start"] - 2.5) < 1e-4
+    assert abs(pl["repainting_end"] - 6.5) < 1e-4
+    assert pl["bpm"] == 120
+    assert res.params["prefix_inpaint"] is True
+
+    # Opt-out via prefix_inpaint=False disables prefix prepending
+    req_no = GenerateRequest(
+        track_id="bass",
+        role="bass",
+        start_bar=5,
+        end_bar=7,
+        duration_samples=sr * 4,
+        sample_rate=sr,
+        grid=Grid(key="Am", tempo_events=[TempoEvent(tick=0, bpm=120.0)]),
+        ppq=480,
+        notes=[NoteEvent(id="n2", start_tick=4 * 1920, duration_ticks=960, pitch=45, velocity=96)],
+        chords=[],
+        lyrics=[],
+        identity=TrackIdentity(type="prompt", prompt="solo analog bass"),
+        context_audio={"pre_roll": pre_wav},
+        params={"prefix_inpaint": False},
+        seed=78,
+    )
+    res_no = adapter.generate(req_no)
+    pl2 = captured[1]
+    assert pl2["prefix_samples"] == 0
+    assert pl2["repainting_start"] == 0.0
+    assert abs(pl2["lora_scale"] - 1.0) < 1e-6       # Instrumental default!
+    assert res_no.params["prefix_inpaint"] is False

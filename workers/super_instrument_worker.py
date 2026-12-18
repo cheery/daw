@@ -5,9 +5,13 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
+
+os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/triton_cache")
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/torchinductor_cache")
 
 
 def _cleanup_gpu() -> None:
@@ -88,17 +92,22 @@ def main() -> int:
 
             info = sf.info(guide_path)
             dur = float(info.duration)
+            sr = int(info.samplerate)
+            rep_start = float(job.get("repainting_start", 0.0))
+            rep_end = float(job.get("repainting_end", dur))
+            prefix_samples = int(job.get("prefix_samples", 0))
+            target_samples = int(job.get("target_samples", 0))
             lyrics = str(job.get("lyrics", "[Instrumental]"))
             lang = str(job.get("vocal_language", "unknown"))
             instrumental = lang == "unknown" or lyrics.strip() in ("", "[Instrumental]")
 
-            params = GenerationParams(
+            gen_kwargs = dict(
                 task_type="lego",
                 instruction=str(job["instruction"]),
                 src_audio=str(guide_path),
                 reference_audio=job.get("reference_audio_path"),
-                repainting_start=0.0,
-                repainting_end=dur,
+                repainting_start=rep_start,
+                repainting_end=min(rep_end, dur),
                 caption=str(job.get("caption", "solo musical instrument")),
                 lyrics=lyrics,
                 instrumental=instrumental,
@@ -107,10 +116,16 @@ def main() -> int:
                 inference_steps=int(job.get("steps", 40)),
                 guidance_scale=float(job.get("guidance_scale", 2.0)),
                 use_adg=True,
-                shift=1.0,
+                shift=float(job.get("shift", 3.0 if "xl" in config_path.lower() else 1.0)),
                 seed=int(job.get("seed", 42)),
                 thinking=False,
             )
+            if job.get("bpm"):
+                gen_kwargs["bpm"] = int(job["bpm"])
+            if job.get("keyscale"):
+                gen_kwargs["keyscale"] = str(job["keyscale"])
+
+            params = GenerationParams(**gen_kwargs)
             cfg = GenerationConfig(
                 batch_size=1,
                 use_random_seed=False,
@@ -121,7 +136,21 @@ def main() -> int:
             if not res.success or not res.audios:
                 raise RuntimeError(f"Super-instrument generation failed: {res.error or res.status_message}")
             produced = Path(res.audios[0]["path"])
-            if produced.resolve() != out_path.resolve():
+            if prefix_samples > 0:
+                import numpy as np  # type: ignore
+
+                arr, out_sr = sf.read(produced, dtype="float32", always_2d=True)
+                # Scale prefix_samples if output SR differs from guide SR
+                eff_prefix = int(round(prefix_samples * (out_sr / max(1, sr))))
+                trimmed = arr[eff_prefix:]
+                if target_samples > 0:
+                    eff_target = int(round(target_samples * (out_sr / max(1, sr))))
+                    if len(trimmed) < eff_target:
+                        trimmed = np.pad(trimmed, ((0, eff_target - len(trimmed)), (0, 0)))
+                    else:
+                        trimmed = trimmed[:eff_target]
+                sf.write(out_path, trimmed, out_sr, subtype="PCM_24")
+            elif produced.resolve() != out_path.resolve():
                 shutil.copyfile(produced, out_path)
 
         _cleanup_gpu()
