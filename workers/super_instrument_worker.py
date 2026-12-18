@@ -41,7 +41,22 @@ def main() -> int:
             from acestep.inference import GenerationConfig, GenerationParams, generate_music  # type: ignore
 
             repo_root = str(Path(__file__).resolve().parents[1] / ".venvs" / "repos" / "ACE-Step-1.5")
-            config_path = str(job.get("config_path", "acestep-v15-base"))
+            lora_path = job.get("lora_path")
+            config_path = job.get("config_path")
+            if not config_path:
+                config_path = "acestep-v15-base"
+                if lora_path:
+                    cfg_p = Path(str(lora_path)) / "adapter_config.json"
+                    if cfg_p.is_file():
+                        try:
+                            base_name = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("base_model_name_or_path") or "").lower()
+                            for var in ("acestep-v15-xl-base", "acestep-v15-xl-sft", "acestep-v15-xl-turbo"):
+                                if var in base_name:
+                                    config_path = var
+                                    break
+                        except Exception:
+                            pass
+            config_path = str(config_path)
             device = str(job.get("device", "auto"))
             if device == "auto":
                 if torch.cuda.is_available():

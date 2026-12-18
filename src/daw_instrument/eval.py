@@ -151,7 +151,7 @@ def render_local_xpu_eval(
     vocal_language: str = "unknown",
     duration_sec: float = 16.0,
     lora_scale: float = 1.0,
-    config_path: str = "acestep-v15-base",
+    config_path: str | None = None,
     device: str = "auto",
     steps: int = 40,
     guidance_scale: float = 2.0,
@@ -161,6 +161,10 @@ def render_local_xpu_eval(
     import torch
     from acestep.handler import AceStepHandler
     from acestep.inference import GenerationConfig, GenerationParams, generate_music
+    from .adapter import infer_config_path_from_lora
+
+    if not config_path:
+        config_path = infer_config_path_from_lora(lora_path)
 
     repo_root = str(Path(__file__).resolve().parents[2] / ".venvs" / "repos" / "ACE-Step-1.5")
     if device == "auto":

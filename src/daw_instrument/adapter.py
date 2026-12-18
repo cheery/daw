@@ -1,6 +1,7 @@
 """daw-core GeneratorAdapter wrapping the trained ACE-Step 1.5 LoRA Super-Instrument."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -22,10 +23,29 @@ _DEFAULT_PYTHON_CANDIDATES = (
     Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
 )
 _DEFAULT_LORA_CANDIDATES = (
+    _REPO_ROOT / "loras" / "stage2_xl_super",
     _REPO_ROOT / "loras" / "stage2_super",
     _REPO_ROOT / "loras" / "stage1_super",
     _REPO_ROOT / "loras" / "stage0_urmp",
 )
+
+
+def infer_config_path_from_lora(lora_path: Path | str | None, default: str = "acestep-v15-base") -> str:
+    """Infer the matching ACE-Step base checkpoint name (2B vs 4B XL) from a LoRA's `adapter_config.json`."""
+    if not lora_path:
+        return default
+    cfg_file = Path(lora_path) / "adapter_config.json"
+    if not cfg_file.is_file():
+        return default
+    try:
+        meta = json.loads(cfg_file.read_text(encoding="utf-8"))
+        base = str(meta.get("base_model_name_or_path") or "").lower()
+        for variant in ("acestep-v15-xl-base", "acestep-v15-xl-sft", "acestep-v15-xl-turbo", "acestep-v15-base", "acestep-v15-sft", "acestep-v15-turbo"):
+            if variant in base:
+                return variant
+    except Exception:
+        pass
+    return default
 
 
 def resolve_default_lora(explicit: Path | str | None = None) -> str | None:
@@ -118,6 +138,7 @@ class SuperInstrumentAdapter:
                 requires_gpu=str(req.params.get("device", "auto")) != "cpu",
                 estimated_vram_gb=10.0,
             )
+            cfg_path = str(req.params.get("config_path") or infer_config_path_from_lora(lora_path))
             payload: dict[str, Any] = {
                 "guide_audio_path": str(guide_wav),
                 "output_path": str(out_wav),
@@ -128,7 +149,7 @@ class SuperInstrumentAdapter:
                 "caption": caption,
                 "lyrics": lyrics_text or "[Instrumental]",
                 "vocal_language": vocal_language,
-                "config_path": str(req.params.get("config_path", "acestep-v15-base")),
+                "config_path": cfg_path,
                 "device": str(req.params.get("device", "auto")),
                 "steps": int(req.params.get("steps", 40)),
                 "guidance_scale": float(req.params.get("guidance_scale", 2.0)),

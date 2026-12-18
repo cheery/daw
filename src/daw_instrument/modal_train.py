@@ -828,6 +828,204 @@ def preprocess_stage2(
 @app.function(
     image=image,
     volumes={VOL_MOUNT: vol},
+    cpu=4,
+    memory=8192,
+    timeout=3600,
+)
+def setup_xl() -> dict[str, Any]:
+    """Download ACE-Step 1.5 XL 4B (`acestep-v15-xl-base`) onto the persistent Modal Volume."""
+    from acestep.model_downloader import download_submodel
+
+    ckpt_dir = Path(VOL_MOUNT) / "checkpoints"
+    xl_dir = ckpt_dir / "acestep-v15-xl-base"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    if (xl_dir / "config.json").is_file() and (xl_dir / "model.safetensors.index.json").is_file():
+        shards = sorted(xl_dir.glob("model-*.safetensors"))
+        if len(shards) >= 4:
+            print(f"[setup_xl] acestep-v15-xl-base already present ({len(shards)} shards), skipping download.", flush=True)
+            return {"xl_dir": str(xl_dir), "shards": len(shards), "skipped": True}
+
+    print("[setup_xl] Downloading acestep-v15-xl-base (4B DiT) onto Modal Volume...", flush=True)
+    ok_xl, msg_xl = download_submodel("acestep-v15-xl-base", ckpt_dir)
+    print(f"[setup_xl] ok={ok_xl} {msg_xl}", flush=True)
+    if not ok_xl:
+        raise RuntimeError(f"acestep-v15-xl-base download failed: {msg_xl}")
+    vol.commit()
+    return {"xl_dir": str(xl_dir), "shards": len(list(xl_dir.glob("model-*.safetensors"))), "skipped": False}
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=32768,
+    timeout=5400,
+)
+def preprocess_stage2_xl(
+    run_name: str = "stage2_xl_super",
+    source_run: str = "stage2_super",
+) -> dict[str, Any]:
+    """Refresh ONLY 4B XL `encoder_hidden_states` for all Stage 1+2 pairs (reusing 100% identical VAE latents)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    import torch
+    from acestep.handler import AceStepHandler
+    from acestep.training.dataset_builder_modules.preprocess_encoder import run_encoder
+    from acestep.training.dataset_builder_modules.preprocess_lyrics import encode_lyrics
+    from acestep.training.dataset_builder_modules.preprocess_text import encode_text
+    from daw_instrument.dataset import _read_audio_slice, load_pairs_jsonl
+
+    src_root = Path(VOL_MOUNT) / "tensors" / source_run
+    out_root = Path(VOL_MOUNT) / "tensors" / run_name
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    src_manifest_p = src_root / "cache_manifest.json"
+    if not src_manifest_p.is_file():
+        raise RuntimeError(f"Missing {src_manifest_p}. Run preprocess_stage2 first.")
+    src_manifest = json.loads(src_manifest_p.read_text(encoding="utf-8"))
+    shards = list(src_manifest.get("shards", []))
+
+    tr_jsonl = src_root / "pairs_train.jsonl"
+    va_jsonl = src_root / "pairs_val.jsonl"
+    shutil.copyfile(tr_jsonl, out_root / "pairs_train.jsonl")
+    shutil.copyfile(va_jsonl, out_root / "pairs_val.jsonl")
+    all_pairs = load_pairs_jsonl(tr_jsonl) + load_pairs_jsonl(va_jsonl)
+
+    # Deduplicate by pair_id preserving order
+    unique_pairs = list({p.pair_id: p for p in all_pairs}.values())
+    print(f"[preprocess_stage2_xl] Refreshing 4B XL encoder states for {len(unique_pairs)} pairs...", flush=True)
+
+    enc_cache_path = out_root / "xl_enc_cache.pt"
+    enc_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    if enc_cache_path.is_file():
+        enc_cache = torch.load(enc_cache_path, map_location="cpu", weights_only=False)
+        print(f"[preprocess_stage2_xl] Resuming from existing xl_enc_cache ({len(enc_cache)} already encoded).", flush=True)
+
+    ckpt_link = Path(ACESTEP_ROOT) / "checkpoints"
+    if ckpt_link.exists() or ckpt_link.is_symlink():
+        if ckpt_link.is_symlink():
+            ckpt_link.unlink()
+        else:
+            shutil.rmtree(ckpt_link)
+    ckpt_link.symlink_to(Path(VOL_MOUNT) / "checkpoints")
+
+    dit = AceStepHandler()
+    msg, ok = dit.initialize_service(
+        project_root=ACESTEP_ROOT,
+        config_path="acestep-v15-xl-base",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+    )
+    if not ok:
+        raise RuntimeError(f"ACE-Step XL init failed: {msg}")
+
+    device = dit.device
+    dtype = dit.dtype
+    model = dit.model
+    vae = dit.vae
+    text_encoder = dit.text_encoder
+    text_tokenizer = dit.text_tokenizer
+
+    def _vae_encode_ref(arr_f32: np.ndarray) -> torch.Tensor:
+        wav = torch.from_numpy(arr_f32.T).unsqueeze(0).to(device=device, dtype=vae.dtype)
+        with torch.no_grad():
+            lat = dit.tiled_encode(wav, offload_latent_to_cpu=False)
+        if lat.shape[1] == 64 and lat.shape[2] != 64:
+            lat = lat.transpose(1, 2)
+        return lat.to(device=device, dtype=dtype)
+
+    def _prep_ref(pair: Any) -> tuple[Any, np.ndarray | None]:
+        if pair.pair_id in enc_cache:
+            return pair, None
+        if pair.ref_audio_path and pair.ref_end_sec > pair.ref_start_sec and Path(pair.ref_audio_path).is_file():
+            try:
+                ref_arr = _read_audio_slice(pair.ref_audio_path, pair.ref_start_sec, pair.ref_end_sec, target_sr=48000)
+                return pair, ref_arr
+            except Exception:
+                return pair, None
+        return pair, None
+
+    t0 = time.perf_counter()
+    todo = [p for p in unique_pairs if p.pair_id not in enc_cache]
+    print(f"[preprocess_stage2_xl] Remaining to encode: {len(todo)}/{len(unique_pairs)}", flush=True)
+
+    done = 0
+    chunk_size = 64
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for c0 in range(0, len(todo), chunk_size):
+            chunk = todo[c0 : c0 + chunk_size]
+            for pair, ref_arr in pool.map(_prep_ref, chunk):
+                done += 1
+                dur_sec = max(1.0, float(pair.target_end_sec - pair.target_start_sec))
+                ref_lat = None
+                ref_order = None
+                if ref_arr is not None and len(ref_arr) >= 48000:
+                    ref_lat = _vae_encode_ref(ref_arr)
+                    ref_order = torch.zeros(1, device=device, dtype=torch.long)
+
+                text_prompt = (
+                    f"# Instruction\n{pair.instruction}\n\n"
+                    f"# Caption\n{pair.caption}\n\n"
+                    f"# Metas\n- duration: {int(round(dur_sec))} seconds\n<|endoftext|>"
+                )
+                lyrics_text = f"# Languages\n{pair.vocal_language}\n\n# Lyric\n{pair.lyrics}<|endoftext|>"
+                with torch.no_grad():
+                    text_hs, text_mask = encode_text(text_encoder, text_tokenizer, text_prompt, device, dtype)
+                    lyr_hs, lyr_mask = encode_lyrics(text_encoder, text_tokenizer, lyrics_text, device, dtype)
+                    enc_hs, enc_mask = run_encoder(
+                        model,
+                        text_hidden_states=text_hs,
+                        text_attention_mask=text_mask,
+                        lyric_hidden_states=lyr_hs,
+                        lyric_attention_mask=lyr_mask,
+                        device=device,
+                        dtype=dtype,
+                        refer_audio_hidden_states_packed=ref_lat,
+                        refer_audio_order_mask=ref_order,
+                    )
+                enc_cache[pair.pair_id] = (
+                    enc_hs.squeeze(0).to(torch.bfloat16).cpu(),
+                    enc_mask.squeeze(0).cpu(),
+                )
+                if done % 200 == 0 or done == len(todo):
+                    dt = time.perf_counter() - t0
+                    print(f"[preprocess_stage2_xl] {done}/{len(todo)} ({dt:.1f}s, {done/max(dt,0.1):.1f}/s)", flush=True)
+                if done % 1500 == 0:
+                    torch.save(enc_cache, enc_cache_path)
+                    vol.commit()
+
+    print(f"[preprocess_stage2_xl] Saving {len(enc_cache)} XL encoder entries -> {enc_cache_path}...", flush=True)
+    torch.save(enc_cache, enc_cache_path)
+    manifest_p = out_root / "cache_manifest.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "run_name": run_name,
+                "config_path": "acestep-v15-xl-base",
+                "shards": shards,
+                "encoder_override": str(enc_cache_path),
+                "encoded_pairs": len(enc_cache),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    vol.commit()
+    return {
+        "run_name": run_name,
+        "encoded_pairs": len(enc_cache),
+        "shards": shards,
+        "encoder_override": str(enc_cache_path),
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+    }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
     gpu="A100-40GB",
     memory=32768,
     timeout=5400,
@@ -1404,15 +1602,10 @@ def _render_eval_grid(
     return metrics
 
 
-@app.function(
-    image=image,
-    volumes={VOL_MOUNT: vol},
-    gpu="A100-40GB",
-    memory=49152,
-    timeout=10800,
-)
-def train_lora(
+def _train_lora_core(
+    *,
     run_name: str = "stage0",
+    config_path: str = "acestep-v15-base",
     epochs: int = 20,
     lr: float = 1.5e-4,
     rank: int = 16,
@@ -1425,7 +1618,7 @@ def train_lora(
     epoch_samples: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train continuous flow-matching PEFT LoRA on frozen `acestep-v15-base` with family-balanced sampling."""
+    """Train continuous flow-matching PEFT LoRA on frozen 2B or 4B XL ACE-Step 1.5 with family-balanced sampling."""
     from concurrent.futures import ThreadPoolExecutor
 
     import soundfile as sf
@@ -1469,13 +1662,13 @@ def train_lora(
     dit = AceStepHandler()
     msg, ok = dit.initialize_service(
         project_root=ACESTEP_ROOT,
-        config_path="acestep-v15-base",
+        config_path=config_path,
         device="cuda",
         use_flash_attention=False,
         compile_model=False,
     )
     if not ok:
-        raise RuntimeError(f"ACE-Step init failed: {msg}")
+        raise RuntimeError(f"ACE-Step ({config_path}) init failed: {msg}")
 
     # Build consistent ear-test suite across epochs (instruments + English vocals + Zero-Shot Finnish vocals!)
     val_refs: dict[str, dict[str, Any]] = {}
@@ -1625,6 +1818,31 @@ def train_lora(
             cached = torch.load(shard_p, map_location="cpu", weights_only=False)
             train_data.extend(cached["train"])
             val_data.extend(cached["val"])
+        enc_override_p = manifest.get("encoder_override")
+        if enc_override_p:
+            print(f"[train] Applying model-specific encoder_override from {enc_override_p}...", flush=True)
+            enc_map = torch.load(enc_override_p, map_location="cpu", weights_only=False)
+            matched_tr = matched_va = 0
+            filtered_tr: list[dict[str, Any]] = []
+            filtered_va: list[dict[str, Any]] = []
+            for s in train_data:
+                ov = enc_map.get(s.get("pair_id"))
+                if ov is not None:
+                    s["encoder_hidden_states"], s["encoder_attention_mask"] = ov
+                    filtered_tr.append(s)
+                    matched_tr += 1
+            for s in val_data:
+                ov = enc_map.get(s.get("pair_id"))
+                if ov is not None:
+                    s["encoder_hidden_states"], s["encoder_attention_mask"] = ov
+                    filtered_va.append(s)
+                    matched_va += 1
+            print(
+                f"[train] Applied encoder_override: train={matched_tr}/{len(train_data)}, val={matched_va}/{len(val_data)}",
+                flush=True,
+            )
+            train_data, val_data = filtered_tr, filtered_va
+            del enc_map
         print(
             f"[train] Loaded {len(manifest.get('shards', []))} shards "
             f"({len(train_data)} train, {len(val_data)} val) in {time.perf_counter()-t_load0:.1f}s",
@@ -1823,6 +2041,7 @@ def train_lora(
     model.decoder.save_pretrained(str(final_adapter))
     summary = {
         "run_name": run_name,
+        "config_path": config_path,
         "epochs": epochs,
         "rank": rank,
         "alpha": alpha,
@@ -1839,8 +2058,86 @@ def train_lora(
     }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     vol.commit()
-    print(f"[train] DONE! Saved final PEFT LoRA adapter to {final_adapter}", flush=True)
+    print(f"[train] DONE! Saved final PEFT LoRA adapter ({config_path}) to {final_adapter}", flush=True)
     return summary
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="A100-40GB",
+    memory=49152,
+    timeout=10800,
+)
+def train_lora(
+    run_name: str = "stage0",
+    epochs: int = 20,
+    lr: float = 1.5e-4,
+    rank: int = 16,
+    alpha: int = 32,
+    batch_size: int = 8,
+    grad_accum: int = 2,
+    cfg_dropout: float = 0.15,
+    eval_every: int = 5,
+    balance_strength: float = 0.75,
+    epoch_samples: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train 2B `acestep-v15-base` LoRA on A100-40GB."""
+    return _train_lora_core(
+        run_name=run_name,
+        config_path="acestep-v15-base",
+        epochs=epochs,
+        lr=lr,
+        rank=rank,
+        alpha=alpha,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        cfg_dropout=cfg_dropout,
+        eval_every=eval_every,
+        balance_strength=balance_strength,
+        epoch_samples=epoch_samples,
+        seed=seed,
+    )
+
+
+@app.function(
+    image=image,
+    volumes={VOL_MOUNT: vol},
+    gpu="H100",
+    memory=65536,
+    timeout=10800,
+)
+def train_lora_xl(
+    run_name: str = "stage2_xl_super",
+    epochs: int = 20,
+    lr: float = 1.2e-4,
+    rank: int = 48,
+    alpha: int = 96,
+    batch_size: int = 8,
+    grad_accum: int = 2,
+    cfg_dropout: float = 0.15,
+    eval_every: int = 5,
+    balance_strength: float = 0.75,
+    epoch_samples: int = 4800,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train 4B XL `acestep-v15-xl-base` LoRA on H100 (80 GB VRAM)."""
+    return _train_lora_core(
+        run_name=run_name,
+        config_path="acestep-v15-xl-base",
+        epochs=epochs,
+        lr=lr,
+        rank=rank,
+        alpha=alpha,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        cfg_dropout=cfg_dropout,
+        eval_every=eval_every,
+        balance_strength=balance_strength,
+        epoch_samples=epoch_samples,
+        seed=seed,
+    )
 
 
 @app.local_entrypoint()
@@ -1892,6 +2189,34 @@ def main(
                 max_pairs_per_class=max_pairs_per_slakh_class,
             )
         )
+    if stage in ("setup_xl", "stage2_xl"):
+        print("==> 4B XL (1/3): setup_xl (download acestep-v15-xl-base onto Volume)", flush=True)
+        print(setup_xl.remote())
+    if stage in ("preprocess_stage2_xl", "stage2_xl"):
+        eff_run = "stage2_xl_super" if run_name == "stage0" else run_name
+        print(f"==> 4B XL (2/3): preprocess_stage2_xl ({eff_run})", flush=True)
+        print(preprocess_stage2_xl.remote(run_name=eff_run))
+    if stage in ("train_xl", "stage2_xl"):
+        eff_run = "stage2_xl_super" if run_name == "stage0" else run_name
+        eff_rank = 48 if rank == 16 else rank
+        eff_alpha = 96 if alpha == 32 else alpha
+        eff_lr = 1.2e-4 if lr == 1.5e-4 else lr
+        eff_epoch_samples = 4800 if epoch_samples == 0 else epoch_samples
+        print(
+            f"==> 4B XL (3/3): train_lora_xl ({eff_run}, r={eff_rank}, a={eff_alpha}, epochs={epochs}, "
+            f"lr={eff_lr}, balance={balance_strength}, epoch_samples={eff_epoch_samples})",
+            flush=True,
+        )
+        res = train_lora_xl.remote(
+            run_name=eff_run,
+            epochs=epochs,
+            lr=eff_lr,
+            rank=eff_rank,
+            alpha=eff_alpha,
+            balance_strength=balance_strength,
+            epoch_samples=eff_epoch_samples,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "loss_log"}, indent=2))
     if stage in ("train", "all", "stage1", "stage2"):
         if stage == "stage2" and run_name == "stage0":
             eff_run = "stage2_super"

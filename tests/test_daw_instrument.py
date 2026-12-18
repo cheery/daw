@@ -10,7 +10,7 @@ from daw_adapters import default_registry
 from daw_adapters.sfizz import write_midi_file
 from daw_core import NoteEvent, Project, TempoEvent
 from daw_core.store import write_audio_file
-from daw_instrument.adapter import SuperInstrumentAdapter
+from daw_instrument.adapter import SuperInstrumentAdapter, infer_config_path_from_lora
 from daw_instrument.dataset import (
     build_balanced_epoch_indices,
     build_disjoint_pairs,
@@ -488,3 +488,17 @@ def test_hierarchical_balanced_epoch_sampler():
     # balance_strength=0.0 returns an exact permutation when epoch_size == len(codes)
     unif = build_balanced_epoch_indices(codes, epoch_size=len(codes), balance_strength=0.0, seed=1)
     assert sorted(unif) == list(range(len(codes)))
+
+
+def test_infer_config_path_from_lora(tmp_path):
+    import json
+
+    d2 = tmp_path / "lora_2b"
+    d4 = tmp_path / "lora_4b"
+    d2.mkdir()
+    d4.mkdir()
+    (d2 / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/opt/ACE-Step-1.5/checkpoints/acestep-v15-base"}))
+    (d4 / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/opt/ACE-Step-1.5/checkpoints/acestep-v15-xl-base"}))
+    assert infer_config_path_from_lora(d2) == "acestep-v15-base"
+    assert infer_config_path_from_lora(d4) == "acestep-v15-xl-base"
+    assert infer_config_path_from_lora(None) == "acestep-v15-base"
