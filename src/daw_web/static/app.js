@@ -356,15 +356,30 @@
     try {
       const ctx = ensureAudioCtx();
       if (ctx.state === "suspended") ctx.resume();
-      const osc = ctx.createOscillator();
+      const now = ctx.currentTime;
+      const freq = 440 * Math.pow(2, (midi - 69) / 12);
+      const oscMain = ctx.createOscillator();
+      const oscBody = ctx.createOscillator();
+      const lpf = ctx.createBiquadFilter();
       const g = ctx.createGain();
-      osc.type = "triangle";
-      osc.frequency.value = 440 * Math.pow(2, (midi - 69) / 12);
-      g.gain.setValueAtTime(0.12, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-      osc.connect(g).connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.24);
+      oscMain.type = "sawtooth";
+      oscBody.type = "triangle";
+      oscMain.frequency.setValueAtTime(freq, now);
+      oscBody.frequency.setValueAtTime(freq, now);
+      lpf.type = "lowpass";
+      lpf.frequency.setValueAtTime(Math.min(4800, freq * 5.0 + 800), now);
+      lpf.Q.setValueAtTime(0.8, now);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.36, now + 0.012);
+      g.gain.setValueAtTime(0.32, now + 0.12);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+      oscMain.connect(lpf);
+      oscBody.connect(lpf);
+      lpf.connect(g).connect(ctx.destination);
+      oscMain.start(now);
+      oscBody.start(now);
+      oscMain.stop(now + 0.36);
+      oscBody.stop(now + 0.36);
     } catch (_) {}
   }
 
