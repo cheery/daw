@@ -42,7 +42,7 @@ vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git", "ffmpeg", "libsndfile1", "curl")
+    .apt_install("git", "ffmpeg", "libsndfile1", "curl", "pigz")
     .pip_install(
         "torch==2.6.0",
         "torchaudio==2.6.0",
@@ -378,41 +378,55 @@ def setup_stage1(max_wavs_per_singer: int = 160, skip_guitarset: bool = False) -
     }
 
 
+SLAKH_HF_URL = "https://huggingface.co/datasets/projectlosangeles/Slakh2100/resolve/main/slakh2100_flac_redux.tar.gz"
 SLAKH_ZENODO_URL = "https://zenodo.org/records/4599666/files/slakh2100_flac_redux.tar.gz?download=1"
 
 
 @app.function(
     image=image,
     volumes={VOL_MOUNT: vol},
-    cpu=4,
+    cpu=8,
     memory=8192,
     timeout=3600,
 )
 def setup_stage2(
     max_tracks: int = 240,
-    slakh_url: str = SLAKH_ZENODO_URL,
+    slakh_url: str = SLAKH_HF_URL,
 ) -> dict[str, Any]:
-    """Stream-download a curated, drum-free subset of Slakh2100-redux (stems + MIDI + metadata) onto Modal Volume."""
+    """Stream-download a curated, drum-free subset of Slakh2100-redux via fast HF CDN + pigz onto Modal Volume."""
     from daw_instrument.dataset import classify_slakh_program, discover_slakh_stems, parse_slakh_metadata_yaml
 
     slakh_dir = Path(VOL_MOUNT) / "slakh2100"
     slakh_dir.mkdir(parents=True, exist_ok=True)
-    existing_metas = [p for p in slakh_dir.rglob("metadata.yaml") if "omitted" not in {x.lower() for x in p.parts}]
-    if len(existing_metas) >= max_tracks:
-        stems = discover_slakh_stems(slakh_dir)
+    existing_stems = discover_slakh_stems(slakh_dir)
+    existing_tracks = {s.piece_id for s in existing_stems}
+    if len(existing_tracks) >= int(max_tracks * 0.85):
         by_cls: dict[str, int] = {}
-        for s in stems:
+        for s in existing_stems:
             by_cls[s.instrument_code] = by_cls.get(s.instrument_code, 0) + 1
         print(
-            f"[setup_stage2] Slakh2100 already present ({len(existing_metas)} tracks, {len(stems)} melodic stems), skipping download.",
+            f"[setup_stage2] Slakh2100 already present ({len(existing_tracks)} complete tracks, "
+            f"{len(existing_stems)} melodic stems), skipping download.",
             flush=True,
         )
-        return {"tracks": len(existing_metas), "melodic_stems": len(stems), "by_class": dict(sorted(by_cls.items()))}
+        return {"tracks": len(existing_tracks), "melodic_stems": len(existing_stems), "by_class": dict(sorted(by_cls.items()))}
+
+    # Clean out any partial/incomplete tracks from earlier interrupted downloads
+    if slakh_dir.exists():
+        for child in list(slakh_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+        vol.commit()
+
+    # Slakh2100 tarball entries are interleaved across tracks; whitelist ~1.25x IDs up front to yield ~max_tracks non-omitted tracks
+    n_ids = int(round(max_tracks * 1.25))
+    whitelist_tracks = {f"Track{i:05d}" for i in range(1, n_ids + 1)}
 
     def _prune_track_dir(track_dir: Path) -> int:
-        """Delete drum/SFX/unmatched stems immediately so the Volume stores only clean melodic Slakh stems."""
+        """Delete drum/SFX/unmatched stems so the Volume stores only clean melodic Slakh stems."""
         meta_p = track_dir / "metadata.yaml"
         if not meta_p.is_file():
+            shutil.rmtree(track_dir, ignore_errors=True)
             return 0
         stems_meta = parse_slakh_metadata_yaml(meta_p)
         keep_ids: set[str] = set()
@@ -451,33 +465,61 @@ def setup_stage2(
                 flac_p = stems_sub / f"{sid}.flac"
                 if sid not in keep_ids or not flac_p.is_file():
                     mid_p.unlink(missing_ok=True)
+        if kept == 0:
+            shutil.rmtree(track_dir, ignore_errors=True)
         return kept
 
-    print(f"[setup_stage2] Streaming up to {max_tracks} clean tracks from {slakh_url}...", flush=True)
-    req = urllib.request.Request(slakh_url, headers={"User-Agent": "daw-instrument/0.3"})
-    completed_tracks: set[str] = {p.parent.name for p in existing_metas}
-    current_track_dir: Path | None = None
-    current_track_name: str | None = None
-    extracted_files = 0
+    print(
+        f"[setup_stage2] Streaming Slakh2100 via curl|pigz for {len(whitelist_tracks)} whitelisted track IDs from {slakh_url}...",
+        flush=True,
+    )
     t0 = time.perf_counter()
+    last_log = t0
+    scanned = 0
+    extracted_files = 0
+    extracted_bytes = 0
+    touched_tracks: set[Path] = set()
+    tracks_with_meta: set[str] = set()
 
-    with urllib.request.urlopen(req, timeout=3600) as resp:
-        with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+    curl_proc = subprocess.Popen(
+        ["curl", "-sSL", "--retry", "5", "--retry-delay", "3", slakh_url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    pigz_proc = subprocess.Popen(
+        ["pigz", "-dc"],
+        stdin=curl_proc.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert curl_proc.stdout is not None and pigz_proc.stdout is not None
+    curl_proc.stdout.close()
+
+    try:
+        with tarfile.open(fileobj=pigz_proc.stdout, mode="r|") as tf:
             for member in tf:
+                scanned += 1
+                now = time.perf_counter()
+                if now - last_log >= 20.0:
+                    print(
+                        f"[setup_stage2] scanned={scanned:,} entries, kept={extracted_files:,} files "
+                        f"({extracted_bytes / (1024**3):.2f} GB), metas={len(tracks_with_meta)} ({now - t0:.0f}s)",
+                        flush=True,
+                    )
+                    last_log = now
                 if not member.isfile():
                     continue
                 parts = [p for p in Path(member.name).parts if p not in ("", ".", "..")]
                 if any(p.lower() == "omitted" for p in parts):
                     continue
-                # Find TrackXXXXX component
                 track_idx = next((i for i, p in enumerate(parts) if p.startswith("Track")), -1)
                 if track_idx < 0 or track_idx + 1 >= len(parts):
                     continue
                 track_name = parts[track_idx]
+                if track_name not in whitelist_tracks:
+                    continue
                 rel_in_track = parts[track_idx + 1 :]
                 base = rel_in_track[-1]
-
-                # Skip full mixes and combined MIDI to save massive bandwidth/storage
                 if base in ("mix.flac", "all_src.mid") or base.startswith("."):
                     continue
                 keep = (
@@ -488,29 +530,12 @@ def setup_stage2(
                 if not keep:
                     continue
 
-                # When stream moves to a new track, finalize/prune the previous track
-                if current_track_name is not None and track_name != current_track_name and current_track_dir is not None:
-                    kept_cnt = _prune_track_dir(current_track_dir)
-                    if kept_cnt > 0:
-                        completed_tracks.add(current_track_name)
-                    if len(completed_tracks) % 25 == 0 and len(completed_tracks) > 0:
-                        print(
-                            f"[setup_stage2] {len(completed_tracks)}/{max_tracks} tracks ready "
-                            f"({extracted_files} files, {time.perf_counter()-t0:.0f}s)...",
-                            flush=True,
-                        )
-                        vol.commit()
-                    if len(completed_tracks) >= max_tracks:
-                        break
-
-                split_folder = parts[track_idx - 1] if track_idx >= 1 and parts[track_idx - 1] in ("train", "validation", "test") else "train"
+                split_folder = (
+                    parts[track_idx - 1]
+                    if track_idx >= 1 and parts[track_idx - 1] in ("train", "validation", "test")
+                    else "train"
+                )
                 track_dir = slakh_dir / split_folder / track_name
-                current_track_name = track_name
-                current_track_dir = track_dir
-
-                if track_name in completed_tracks:
-                    continue
-
                 out_path = track_dir.joinpath(*rel_in_track)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 src_f = tf.extractfile(member)
@@ -518,10 +543,24 @@ def setup_stage2(
                     with out_path.open("wb") as out_f:
                         shutil.copyfileobj(src_f, out_f, length=262144)
                     extracted_files += 1
+                    extracted_bytes += member.size
+                    touched_tracks.add(track_dir)
+                    if base == "metadata.yaml":
+                        tracks_with_meta.add(track_name)
+    finally:
+        pigz_proc.wait()
+        curl_proc.wait()
 
-    if current_track_dir is not None and current_track_name is not None and len(completed_tracks) < max_tracks:
-        if _prune_track_dir(current_track_dir) > 0:
-            completed_tracks.add(current_track_name)
+    print(
+        f"[setup_stage2] Stream complete in {time.perf_counter()-t0:.1f}s "
+        f"(scanned={scanned:,}, raw_kept={extracted_files:,} files / {extracted_bytes/(1024**3):.2f} GB). "
+        f"Pruning drums/SFX across {len(touched_tracks)} tracks...",
+        flush=True,
+    )
+    kept_tracks = 0
+    for td in sorted(touched_tracks):
+        if _prune_track_dir(td) > 0:
+            kept_tracks += 1
 
     vol.commit()
     stems = discover_slakh_stems(slakh_dir)
@@ -530,10 +569,10 @@ def setup_stage2(
         by_cls[s.instrument_code] = by_cls.get(s.instrument_code, 0) + 1
     print(
         f"[setup_stage2] DONE in {time.perf_counter()-t0:.1f}s! "
-        f"{len(completed_tracks)} tracks, {len(stems)} melodic stems: {dict(sorted(by_cls.items()))}",
+        f"{kept_tracks} clean tracks, {len(stems)} melodic stems: {dict(sorted(by_cls.items()))}",
         flush=True,
     )
-    return {"tracks": len(completed_tracks), "melodic_stems": len(stems), "by_class": dict(sorted(by_cls.items()))}
+    return {"tracks": kept_tracks, "melodic_stems": len(stems), "by_class": dict(sorted(by_cls.items()))}
 
 
 @app.function(
@@ -1803,7 +1842,7 @@ def main(
     stage: str = "all",
     run_name: str = "stage0",
     urmp_url: str = "",
-    slakh_url: str = SLAKH_ZENODO_URL,
+    slakh_url: str = SLAKH_HF_URL,
     epochs: int = 20,
     lr: float = 1.5e-4,
     rank: int = 16,
