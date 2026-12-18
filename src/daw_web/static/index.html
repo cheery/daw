@@ -83,6 +83,7 @@
         <button class="tab" data-tab="piano-roll">Piano Roll</button>
         <button class="tab" data-tab="chords">Master Chords</button>
         <button class="tab" data-tab="abc">ABC Plan</button>
+        <button class="tab" data-tab="provenance">🧬 Provenance</button>
         <div class="drawer-spacer"></div>
         <span id="sel-readout" class="muted small"></span>
         <span id="active-track-label" class="muted small">No track selected</span>
@@ -251,6 +252,16 @@
           <button id="btn-save-abc" class="btn btn-primary">Save ABC</button>
         </div>
         <textarea id="abc-input" class="code-box" rows="6" placeholder="No ABC plan stored for this track yet."></textarea>
+      </div>
+
+      <div id="tab-provenance" class="tab-panel">
+        <div class="panel-toolbar">
+          <span class="muted small">Alkuperätieto (Provenance): mikä tuotti, mistä syötteistä ja millä parametreillä</span>
+          <div class="drawer-spacer"></div>
+          <button id="btn-prov-project" class="btn btn-xs">Full Project JSON</button>
+          <button id="btn-prov-refresh" class="btn btn-xs">Refresh</button>
+        </div>
+        <div id="provenance-body" class="code-box" style="max-height:220px;overflow:auto;font-family:monospace;font-size:12px;white-space:pre-wrap;">Select a track to inspect provenance.</div>
       </div>
     </section>
   </main>

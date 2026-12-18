@@ -757,12 +757,47 @@
       row.classList.toggle("selected", row.dataset.track === trackId);
     }
     if (!track) return;
+    renderProvenancePanel(track);
     try {
       const sym = await api(`/api/tracks/${encodeURIComponent(trackId)}/symbolic`);
       state.symbolic = sym;
       elAbcInput.value = sym.abc || "";
       drawPianoRoll();
     } catch (_) {}
+  }
+
+  function renderProvenancePanel(track) {
+    const elProv = document.getElementById("provenance-body");
+    if (!elProv) return;
+    if (!track) {
+      elProv.textContent = "Select a track to inspect provenance.";
+      return;
+    }
+    const fmtProv = (pr) => {
+      if (!pr) return "  (none)";
+      const head = [
+        `op=${pr.operation}`,
+        pr.producer ? `producer=${pr.producer}` : "",
+        pr.model ? `model=${pr.model}` : "",
+        pr.lora ? `lora=${pr.lora}` : "",
+        pr.seed !== null && pr.seed !== undefined ? `seed=${pr.seed}` : "",
+      ].filter(Boolean).join(" | ");
+      const ins = (pr.inputs || []).map((i) => `    ← [${i.kind}${i.role ? ":" + i.role : ""}] ${i.ref}${i.range_bars ? ` bars ${i.range_bars[0]}..${i.range_bars[1]}` : ""}`).join("\n");
+      const paramsStr = pr.params && Object.keys(pr.params).length ? `    params: ${JSON.stringify(pr.params)}` : "";
+      return [`  ${head}`, ins, paramsStr].filter(Boolean).join("\n");
+    };
+    const lines = [`=== Track: ${track.name} (${track.id}, role=${track.role}) ===`];
+    lines.push("Identity provenance:");
+    lines.push(fmtProv(track.identity && track.identity.provenance));
+    lines.push("Symbolic provenance:");
+    lines.push(fmtProv(track.symbolic_provenance));
+    lines.push(`Clips (${(track.clips || []).length}):`);
+    for (const c of track.clips || []) {
+      const tk = (c.takes_meta || []).find((t) => t.id === c.active_take_id);
+      lines.push(`\n• ${c.id} [bars ${c.start_bar}..${c.end_bar}] active=${c.active_take_id}`);
+      lines.push(fmtProv(tk && tk.provenance));
+    }
+    elProv.textContent = lines.join("\n");
   }
 
   function renderProjectUI() {
@@ -1615,7 +1650,31 @@
 
   // Drawer tabs
   for (const tabBtn of document.querySelectorAll(".tab")) {
-    tabBtn.addEventListener("click", () => openDrawerTab(tabBtn.dataset.tab));
+    tabBtn.addEventListener("click", () => {
+      openDrawerTab(tabBtn.dataset.tab);
+      if (tabBtn.dataset.tab === "provenance" && state.project && state.selectedTrackId) {
+        const tr = state.project.tracks.find((t) => t.id === state.selectedTrackId);
+        renderProvenancePanel(tr);
+      }
+    });
+  }
+  const btnProvProject = document.getElementById("btn-prov-project");
+  if (btnProvProject) {
+    btnProvProject.addEventListener("click", async () => {
+      const elProv = document.getElementById("provenance-body");
+      if (!elProv) return;
+      const full = await api("/api/provenance");
+      elProv.textContent = JSON.stringify(full, null, 2);
+    });
+  }
+  const btnProvRefresh = document.getElementById("btn-prov-refresh");
+  if (btnProvRefresh) {
+    btnProvRefresh.addEventListener("click", async () => {
+      const elProv = document.getElementById("provenance-body");
+      if (!elProv || !state.selectedTrackId) return;
+      const trProv = await api(`/api/provenance?track_id=${encodeURIComponent(state.selectedTrackId)}`);
+      elProv.textContent = JSON.stringify(trProv, null, 2);
+    });
   }
 
   // Keyboard shortcuts: Space (play/pause), Ctrl+Z (undo), Ctrl+Y / Ctrl+Shift+Z (redo)

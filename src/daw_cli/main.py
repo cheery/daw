@@ -170,6 +170,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("project", type=Path)
     c.add_argument("revision", type=int)
 
+    c = sub.add_parser("provenance", help="Inspect origin/lineage provenance for a take, clip, track, or entire project")
+    c.add_argument("project", type=Path)
+    c.add_argument("--take", default=None, help="Trace full lineage of a specific take ID")
+    c.add_argument("--clip", default=None, help="Inspect provenance of a specific clip ID")
+    c.add_argument("--track", default=None, help="Inspect provenance of a track (identity, symbolic, clips)")
+
     return p
 
 
@@ -339,6 +345,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(proj.redo(steps=args.steps), indent=2))
     elif args.cmd == "checkout":
         print(json.dumps(proj.checkout_revision(args.revision), indent=2))
+    elif args.cmd == "provenance":
+        print(
+            json.dumps(
+                proj.get_provenance(take_id=args.take, clip_id=args.clip, track_id=args.track),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
     return 0
 
 

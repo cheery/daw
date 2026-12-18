@@ -21,6 +21,82 @@ class PinnedRegionError(DawError):
 
 
 @dataclass
+class ProvenanceInput:
+    """One typed input dependency contributing to an audio, symbolic, identity, or bounce artifact."""
+
+    kind: str  # take | artifact | symbolic | anchor | pre_roll | post_roll | sibling_stem | external_file | prompt | track | project
+    ref: str
+    role: str = ""
+    sha256: str | None = None
+    range_bars: list[int] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"kind": self.kind, "ref": self.ref}
+        if self.role:
+            d["role"] = self.role
+        if self.sha256:
+            d["sha256"] = self.sha256
+        if self.range_bars:
+            d["range_bars"] = [int(x) for x in self.range_bars]
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProvenanceInput:
+        rb = data.get("range_bars")
+        return cls(
+            kind=str(data.get("kind", "unknown")),
+            ref=str(data.get("ref", "")),
+            role=str(data.get("role", "")),
+            sha256=str(data["sha256"]) if data.get("sha256") else None,
+            range_bars=[int(x) for x in rb] if rb else None,
+        )
+
+
+@dataclass
+class Provenance:
+    """Universal origin/lineage record: WHAT produced this, FROM WHAT inputs, and WITH WHICH parameters."""
+
+    operation: str
+    producer: str = ""
+    model: str | None = None
+    lora: str | None = None
+    inputs: list[ProvenanceInput] = field(default_factory=list)
+    params: dict[str, Any] = field(default_factory=dict)
+    seed: int | None = None
+    actor: str = "system"
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "operation": self.operation,
+            "producer": self.producer,
+            "model": self.model,
+            "lora": self.lora,
+            "inputs": [i.to_dict() for i in self.inputs],
+            "params": dict(self.params),
+            "seed": self.seed,
+            "actor": self.actor,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> Provenance | None:
+        if not data:
+            return None
+        return cls(
+            operation=str(data.get("operation", "unknown")),
+            producer=str(data.get("producer", "")),
+            model=str(data["model"]) if data.get("model") else None,
+            lora=str(data["lora"]) if data.get("lora") else None,
+            inputs=[ProvenanceInput.from_dict(i) for i in data.get("inputs", []) if isinstance(i, dict)],
+            params=dict(data.get("params", {})),
+            seed=data.get("seed"),
+            actor=str(data.get("actor", "system")),
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+@dataclass
 class TempoEvent:
     tick: int
     bpm: float
@@ -176,15 +252,19 @@ class TrackIdentity:
     anchor_range_bars: list[int] | None = None
     patch: str | None = None
     prompt: str = ""
+    provenance: Provenance | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "type": self.type,
             "artifact_sha256": self.artifact_sha256,
             "anchor_range_bars": list(self.anchor_range_bars) if self.anchor_range_bars else None,
             "patch": self.patch,
             "prompt": self.prompt,
         }
+        if self.provenance is not None:
+            d["provenance"] = self.provenance.to_dict()
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrackIdentity:
@@ -194,6 +274,7 @@ class TrackIdentity:
             anchor_range_bars=list(data["anchor_range_bars"]) if data.get("anchor_range_bars") else None,
             patch=data.get("patch"),
             prompt=str(data.get("prompt", "")),
+            provenance=Provenance.from_dict(data.get("provenance")),
         )
 
 
@@ -246,13 +327,21 @@ class Pin:
 class SymbolicRef:
     notes_artifact: str | None = None
     abc_artifact: str | None = None
+    provenance: Provenance | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"notes_artifact": self.notes_artifact, "abc_artifact": self.abc_artifact}
+        d: dict[str, Any] = {"notes_artifact": self.notes_artifact, "abc_artifact": self.abc_artifact}
+        if self.provenance is not None:
+            d["provenance"] = self.provenance.to_dict()
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SymbolicRef:
-        return cls(notes_artifact=data.get("notes_artifact"), abc_artifact=data.get("abc_artifact"))
+        return cls(
+            notes_artifact=data.get("notes_artifact"),
+            abc_artifact=data.get("abc_artifact"),
+            provenance=Provenance.from_dict(data.get("provenance")),
+        )
 
 
 @dataclass
@@ -356,9 +445,10 @@ class Take:
     parent_take_id: str | None = None
     created_at: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
+    provenance: Provenance | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "id": self.id,
             "artifact_sha256": self.artifact_sha256,
             "artifact_ext": self.artifact_ext,
@@ -370,6 +460,9 @@ class Take:
             "created_at": self.created_at,
             "metrics": dict(self.metrics),
         }
+        if self.provenance is not None:
+            d["provenance"] = self.provenance.to_dict()
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Take:
@@ -384,6 +477,7 @@ class Take:
             parent_take_id=data.get("parent_take_id"),
             created_at=str(data.get("created_at", "")),
             metrics=dict(data.get("metrics", {})),
+            provenance=Provenance.from_dict(data.get("provenance")),
         )
 
 
@@ -472,6 +566,8 @@ class ProjectData:
     grid: Grid = field(default_factory=Grid)
     tracks: list[Track] = field(default_factory=list)
     takes: dict[str, Take] = field(default_factory=dict)
+    provenance: Provenance | None = None
+    bounces: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -486,7 +582,7 @@ class ProjectData:
         raise KeyError(f"Unknown track: {track_id!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "schema_version": self.schema_version,
             "id": self.id,
             "name": self.name,
@@ -497,6 +593,11 @@ class ProjectData:
             "tracks": [t.to_dict() for t in self.tracks],
             "takes": {k: v.to_dict() for k, v in self.takes.items()},
         }
+        if self.provenance is not None:
+            d["provenance"] = self.provenance.to_dict()
+        if self.bounces:
+            d["bounces"] = list(self.bounces)
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProjectData:
@@ -510,4 +611,6 @@ class ProjectData:
             grid=Grid.from_dict(data["grid"]),
             tracks=[Track.from_dict(t) for t in data.get("tracks", [])],
             takes={k: Take.from_dict(v) for k, v in data.get("takes", {}).items()},
+            provenance=Provenance.from_dict(data.get("provenance")),
+            bounces=list(data.get("bounces", [])),
         )

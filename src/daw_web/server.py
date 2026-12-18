@@ -148,6 +148,7 @@ class DawWebApp:
                                     "created_at": tk.created_at,
                                     "parent_take_id": tk.parent_take_id,
                                     "metrics": tk.metrics,
+                                    "provenance": p._effective_take_provenance(tk),
                                 }
                             )
                     clips_enriched.append({**c_stat, "takes_meta": takes_meta})
@@ -156,6 +157,7 @@ class DawWebApp:
                         **t_stat,
                         "mix": t.mix.to_dict(),
                         "identity": t.identity.to_dict(),
+                        "symbolic_provenance": t.symbolic.provenance.to_dict() if t.symbolic.provenance else None,
                         "notes_count": len(lane.notes),
                         "lyrics_count": len(lane.lyrics),
                         "clips": clips_enriched,
@@ -169,6 +171,8 @@ class DawWebApp:
                 "time_signatures": [ts.to_dict() for ts in p.data.grid.time_signatures],
                 "chords": chords,
                 "tracks": tracks_out,
+                "project_provenance": p.data.provenance.to_dict() if p.data.provenance else None,
+                "bounces": list(p.data.bounces),
             }
 
     def get_track_audio_wav(self, track_id: str, start_bar: int = 1, end_bar: int | None = None) -> tuple[bytes, str]:
@@ -602,6 +606,20 @@ class DawWebApp:
         with self._lock:
             return self._sync_from_disk().list_revisions()
 
+    def get_provenance(
+        self,
+        *,
+        take_id: str | None = None,
+        clip_id: str | None = None,
+        track_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self._sync_from_disk().get_provenance(
+                take_id=take_id,
+                clip_id=clip_id,
+                track_id=track_id,
+            )
+
     def diff_revisions(self, rev_a: int, rev_b: int) -> dict[str, Any]:
         with self._lock:
             return self._sync_from_disk().diff_revisions(rev_a, rev_b)
@@ -720,6 +738,16 @@ def _make_handler(app: DawWebApp, shutdown_event: threading.Event) -> type[BaseH
 
                 if path == "/api/history":
                     self._send_json(app.list_revisions())
+                    return
+
+                if path == "/api/provenance":
+                    self._send_json(
+                        app.get_provenance(
+                            take_id=query["take_id"][0] if "take_id" in query else None,
+                            clip_id=query["clip_id"][0] if "clip_id" in query else None,
+                            track_id=query["track_id"][0] if "track_id" in query else None,
+                        )
+                    )
                     return
 
                 if path == "/api/diff":

@@ -39,6 +39,8 @@ from .schema import (
     NoteEvent,
     Pin,
     ProjectData,
+    Provenance,
+    ProvenanceInput,
     RendererConfig,
     Section,
     SymbolicLane,
@@ -125,7 +127,25 @@ class Project:
             tempo_events=[TempoEvent(0, bpm)],
             time_signatures=[TimeSignature(1, time_sig[0], time_sig[1])],
         )
-        data = ProjectData(id=slug, name=name, sample_rate=sample_rate, ppq=ppq, grid=grid)
+        data = ProjectData(
+            id=slug,
+            name=name,
+            sample_rate=sample_rate,
+            ppq=ppq,
+            grid=grid,
+            provenance=Provenance(
+                operation="init",
+                producer="daw_core",
+                params={
+                    "bpm": float(bpm),
+                    "key": key,
+                    "time_sig": [int(time_sig[0]), int(time_sig[1])],
+                    "sample_rate": int(sample_rate),
+                    "ppq": int(ppq),
+                },
+                created_at=_utc_now(),
+            ),
+        )
         proj = cls(root, data, registry=registry)
         proj._write_manifest(bump_revision=False)
         return proj
@@ -450,12 +470,14 @@ class Project:
         *,
         notes: list[NoteEvent] | None = None,
         lyrics: list[LyricEvent] | None = None,
+        provenance: Provenance | None = None,
     ) -> str:
         """Replace symbolic notes and/or lyrics inside [start_bar, end_bar) on a track."""
         track = self.data.get_track(track_id)
         check_can_mutate_symbolic(track, start_bar, end_bar)
         t0, t1 = self.beat_grid.bar_range_to_ticks(start_bar, end_bar)
         lane = load_symbolic_lane(track, self.store)
+        prev_digest = track.symbolic.notes_artifact
 
         if notes is not None:
             kept_notes = [n for n in lane.notes if not (t0 <= n.start_tick < t1)]
@@ -467,6 +489,24 @@ class Project:
         lane.ppq = self.data.ppq
         digest = self.store.put_json(lane.to_dict())
         track.symbolic.notes_artifact = digest
+        if provenance is not None:
+            track.symbolic.provenance = provenance
+        else:
+            sym_inputs: list[ProvenanceInput] = []
+            if prev_digest:
+                sym_inputs.append(ProvenanceInput(kind="symbolic", ref=prev_digest, role="previous_symbolic", sha256=prev_digest))
+            track.symbolic.provenance = Provenance(
+                operation="edit_symbolic",
+                producer="symbolic_editor",
+                inputs=sym_inputs,
+                params={
+                    "track_id": track.id,
+                    "bars": [start_bar, end_bar],
+                    "notes_count": len(lane.notes),
+                    "lyrics_count": len(lane.lyrics),
+                },
+                created_at=_utc_now(),
+            )
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return digest
 
@@ -487,6 +527,7 @@ class Project:
         track = self.data.get_track(track_id)
         check_end = end_bar if end_bar is not None else max(self.total_bars(), start_bar + 1)
         check_can_mutate_symbolic(track, start_bar, check_end)
+        prev_abc = track.symbolic.abc_artifact
         if abc_text is None:
             track.symbolic.abc_artifact = None
             digest: str | None = None
@@ -495,6 +536,14 @@ class Project:
                 raise ValueError("abc_text must be non-empty (pass None to clear)")
             digest = self.store.put_text(abc_text, ext="abc")
             track.symbolic.abc_artifact = digest
+        abc_inputs = [ProvenanceInput(kind="symbolic", ref=prev_abc, role="previous_abc", sha256=prev_abc)] if prev_abc else []
+        track.symbolic.provenance = Provenance(
+            operation="edit_abc",
+            producer="abc_editor",
+            inputs=abc_inputs,
+            params={"track_id": track.id, "bars": [start_bar, check_end], "cleared": abc_text is None},
+            created_at=_utc_now(),
+        )
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return digest
 
@@ -530,11 +579,32 @@ class Project:
             track = self.data.get_track(track_id)
             check_can_mutate_audio(track, start_bar, end_bar)
 
+        ingest_prov = Provenance(
+            operation="ingest_audio_seed",
+            producer="ingest_audio",
+            inputs=[
+                ProvenanceInput(
+                    kind="external_file",
+                    ref=str(src),
+                    role="source_audio",
+                    sha256=digest,
+                    range_bars=[start_bar, end_bar],
+                )
+            ],
+            params={
+                "source_filename": src.name,
+                "bars": [start_bar, end_bar],
+                "pin": bool(pin),
+                "prompt": prompt,
+            },
+            created_at=_utc_now(),
+        )
         track.identity = TrackIdentity(
             type="audio_anchor",
             artifact_sha256=digest,
             anchor_range_bars=[start_bar, end_bar],
             prompt=prompt,
+            provenance=ingest_prov,
         )
         take_id = _new_id("take")
         take = Take(
@@ -545,6 +615,7 @@ class Project:
             params={"source_filename": src.name},
             created_at=_utc_now(),
             metrics=compute_metrics(aligned, self.data.sample_rate),
+            provenance=ingest_prov,
         )
         self.data.takes[take_id] = take
         clip = Clip(id=_new_id(f"clip-{track_id}"), start_bar=start_bar, end_bar=end_bar, active_take_id=take_id)
@@ -818,6 +889,25 @@ class Project:
                             artifact_sha256=anchor_sha,
                             anchor_range_bars=anchor_bars,
                             prompt=track.identity.prompt or f"exploded {role} stem",
+                            provenance=Provenance(
+                                operation="extract_anchor",
+                                producer=f"explode:{separator_adapter}",
+                                inputs=[
+                                    ProvenanceInput(
+                                        kind="track" if source_track_id else "external_file",
+                                        ref=str(source_track_id or audio_path),
+                                        role="source_mix",
+                                        range_bars=anchor_bars,
+                                    )
+                                ],
+                                params={
+                                    "role": role,
+                                    "anchor_sec": float(anchor_sec),
+                                    "detected_bpm": detected_bpm,
+                                    "warped": bool(warp_to_grid_enabled),
+                                },
+                                created_at=_utc_now(),
+                            ),
                         )
 
                 # Transcribe warped stem into unpinned symbolic sub-ranges
@@ -841,10 +931,24 @@ class Project:
                     )
                     blocked_sym = [(p.start_bar, p.end_bar) for p in track.pins if p.lock_symbolic]
                     sym_ranges = _subtract_bar_ranges(start_bar, end_bar, blocked_sym)
+                    trans_prov = Provenance(
+                        operation="transcribe",
+                        producer=transcriber_adapter,
+                        inputs=[
+                            ProvenanceInput(
+                                kind="track" if source_track_id else "external_file",
+                                ref=str(source_track_id or audio_path),
+                                role="source_mix",
+                                range_bars=[start_bar, end_bar],
+                            )
+                        ],
+                        params={**trans_params, "role": role, "warped": bool(warp_to_grid_enabled)},
+                        created_at=_utc_now(),
+                    )
                     for sr0, sr1 in sym_ranges:
                         st0, st1 = self.beat_grid.bar_range_to_ticks(sr0, sr1)
                         sub_notes = [n for n in stem_analysis.notes if st0 <= n.start_tick < st1]
-                        self.edit_symbolic(track.id, sr0, sr1, notes=sub_notes)
+                        self.edit_symbolic(track.id, sr0, sr1, notes=sub_notes, provenance=trans_prov)
                         notes_written += len(sub_notes)
 
                 # Create clips & takes for each unpinned audio sub-range (after identity & symbolic are finalized)
@@ -856,6 +960,28 @@ class Project:
                     digest, ext = self.store.put_audio(seg, self.data.sample_rate)
                     deps_hash, deps_components = compute_region_deps(self.data, track, r0, r1, self.store)
                     take_id = _new_id("take")
+                    explode_inputs = [
+                        ProvenanceInput(
+                            kind="track" if source_track_id else "external_file",
+                            ref=str(source_track_id or audio_path),
+                            role="source_mix",
+                            range_bars=[r0, r1],
+                        )
+                    ]
+                    if source_track_id is not None:
+                        src_tr_obj = self.data.get_track(source_track_id)
+                        for sc in src_tr_obj.clips:
+                            if sc.overlaps(r0, r1):
+                                stk = self.data.takes.get(sc.active_take_id)
+                                explode_inputs.append(
+                                    ProvenanceInput(
+                                        kind="take",
+                                        ref=sc.active_take_id,
+                                        role="source_mix_take",
+                                        sha256=stk.artifact_sha256 if stk else None,
+                                        range_bars=[sc.start_bar, sc.end_bar],
+                                    )
+                                )
                     take = Take(
                         id=take_id,
                         artifact_sha256=digest,
@@ -871,6 +997,20 @@ class Project:
                         deps_hash=deps_hash,
                         created_at=_utc_now(),
                         metrics=compute_metrics(seg, self.data.sample_rate),
+                        provenance=Provenance(
+                            operation="explode_mix",
+                            producer=f"explode:{separator_adapter}",
+                            model=str(sep_res.metadata.get("backend") or separator_adapter),
+                            inputs=explode_inputs,
+                            params={
+                                "role": role,
+                                "bars": [r0, r1],
+                                "warped": bool(warp_to_grid_enabled),
+                                "warp_backend": warp_backend,
+                                "detected_bpm": detected_bpm,
+                            },
+                            created_at=_utc_now(),
+                        ),
                     )
                     self.data.takes[take_id] = take
                     clip = Clip(id=_new_id(f"clip-{track.id}"), start_bar=r0, end_bar=r1, active_take_id=take_id)
@@ -1084,10 +1224,37 @@ class Project:
         take_params: dict[str, Any],
         seed: int | None,
         crossfade_ms: float,
+        provenance: Provenance | None = None,
     ) -> Take:
         """Splice `patch_audio` non-destructively into an enclosing clip or create/replace an exact clip."""
         duration_samples = self.beat_grid.bar_range_duration_samples(start_bar, end_bar)
         patch = fit_to_samples(patch_audio, duration_samples)
+
+        def _attach_parent_input(prov: Provenance | None, parent_id: str | None, *, spliced: bool) -> Provenance | None:
+            if prov is None:
+                return None
+            inputs = list(prov.inputs)
+            if parent_id and not any(i.kind == "take" and i.ref == parent_id for i in inputs):
+                ptk = self.data.takes.get(parent_id)
+                inputs.append(
+                    ProvenanceInput(
+                        kind="take",
+                        ref=parent_id,
+                        role="spliced_base" if spliced else "previous_take",
+                        sha256=ptk.artifact_sha256 if ptk else None,
+                    )
+                )
+            return Provenance(
+                operation=prov.operation,
+                producer=prov.producer,
+                model=prov.model,
+                lora=prov.lora,
+                inputs=inputs,
+                params=dict(prov.params),
+                seed=prov.seed if prov.seed is not None else seed,
+                actor=prov.actor,
+                created_at=prov.created_at or _utc_now(),
+            )
 
         enclosing = next((c for c in track.clips if c.start_bar <= start_bar and c.end_bar >= end_bar), None)
         if enclosing is not None and (enclosing.start_bar < start_bar or enclosing.end_bar > end_bar):
@@ -1124,6 +1291,7 @@ class Project:
                 parent_take_id=prev_take.id,
                 created_at=_utc_now(),
                 metrics=compute_metrics(spliced, self.data.sample_rate),
+                provenance=_attach_parent_input(provenance, prev_take.id, spliced=True),
             )
             self.data.takes[take_id] = take
             enclosing.takes.append(take_id)
@@ -1148,6 +1316,7 @@ class Project:
             parent_take_id=parent_id,
             created_at=_utc_now(),
             metrics=compute_metrics(patch, self.data.sample_rate),
+            provenance=_attach_parent_input(provenance, parent_id, spliced=False),
         )
         self.data.takes[take_id] = take
         if existing_exact is not None:
@@ -1187,6 +1356,19 @@ class Project:
         if plan_res.abc is not None and plan_res.abc.strip():
             digest = self.store.put_text(plan_res.abc, ext="abc")
             track.symbolic.abc_artifact = digest
+            plan_inputs: list[ProvenanceInput] = []
+            if track.symbolic.notes_artifact:
+                plan_inputs.append(ProvenanceInput(kind="symbolic", ref=track.symbolic.notes_artifact, role="notes", sha256=track.symbolic.notes_artifact))
+            if track.identity.prompt:
+                plan_inputs.append(ProvenanceInput(kind="prompt", ref=track.identity.prompt, role="track_prompt"))
+            track.symbolic.provenance = Provenance(
+                operation="plan_region",
+                producer=plan_res.adapter,
+                inputs=plan_inputs,
+                params={**dict(plan_res.params), "bars": [start_bar, end_bar]},
+                seed=plan_res.seed,
+                created_at=_utc_now(),
+            )
         self._last_pinned_conflicts = recompute_staleness(self.data, self.store)
         return {
             "track_id": track.id,
@@ -1273,6 +1455,62 @@ class Project:
                 )
                 extra_take_params["_timbre_locked"] = timbre_meta
 
+        render_inputs: list[ProvenanceInput] = []
+        if track.symbolic.notes_artifact:
+            render_inputs.append(
+                ProvenanceInput(kind="symbolic", ref=track.symbolic.notes_artifact, role="symbolic_guide", sha256=track.symbolic.notes_artifact, range_bars=[start_bar, end_bar])
+            )
+        if track.symbolic.abc_artifact:
+            render_inputs.append(
+                ProvenanceInput(kind="symbolic", ref=track.symbolic.abc_artifact, role="abc_score", sha256=track.symbolic.abc_artifact)
+            )
+        if track.identity.artifact_sha256:
+            render_inputs.append(
+                ProvenanceInput(
+                    kind="anchor",
+                    ref=f"{track.id}:identity",
+                    role="timbre_anchor",
+                    sha256=track.identity.artifact_sha256,
+                    range_bars=track.identity.anchor_range_bars,
+                )
+            )
+        elif track.identity.prompt:
+            render_inputs.append(ProvenanceInput(kind="prompt", ref=track.identity.prompt, role="timbre_prompt"))
+        for ctx_key in sorted(extra_take_params.get("_context_audio_keys", [])):
+            if ctx_key == "pre_roll":
+                pre_clip = next((c for c in reversed(track.clips) if c.end_bar <= start_bar), None)
+                ptk = self.data.takes.get(pre_clip.active_take_id) if pre_clip else None
+                render_inputs.append(
+                    ProvenanceInput(
+                        kind="take" if pre_clip else "pre_roll",
+                        ref=pre_clip.active_take_id if pre_clip else f"{track.id}@bars:{max(1, start_bar - context_bars)}..{start_bar}",
+                        role="prefix_inpaint" if res.params.get("prefix_inpaint") else "pre_roll",
+                        sha256=ptk.artifact_sha256 if ptk else None,
+                        range_bars=[pre_clip.start_bar, pre_clip.end_bar] if pre_clip else [max(1, start_bar - context_bars), start_bar],
+                    )
+                )
+            elif ctx_key.startswith("sibling:"):
+                sib_id = ctx_key.split(":", 1)[1]
+                render_inputs.append(ProvenanceInput(kind="sibling_stem", ref=sib_id, role="context_stem", range_bars=[start_bar, end_bar]))
+        res_meta = res.extra_artifacts.get("metadata", {}) if isinstance(res.extra_artifacts, dict) else {}
+        render_prov = Provenance(
+            operation="render_region",
+            producer=res.adapter,
+            model=str(res_meta.get("config_path") or res.params.get("config_path") or res.params.get("backend") or "") or None,
+            lora=str(res.params.get("lora_path") or res_meta.get("lora_path") or "") or None,
+            inputs=render_inputs,
+            params={
+                **{k: v for k, v in (params or {}).items() if not str(k).startswith("_")},
+                **{k: v for k, v in res.params.items() if not str(k).startswith("_")},
+                "track_id": track.id,
+                "bars": [start_bar, end_bar],
+                "crossfade_ms": crossfade_ms,
+                "lock_timbre": bool(lock_timbre),
+            },
+            seed=res.seed,
+            created_at=_utc_now(),
+        )
+
         return self._commit_region_patch(
             track,
             start_bar,
@@ -1282,6 +1520,7 @@ class Project:
             take_params={**res.params, **extra_take_params},
             seed=res.seed,
             crossfade_ms=crossfade_ms,
+            provenance=render_prov,
         )
 
     def inpaint_region(
@@ -1403,6 +1642,36 @@ class Project:
                 )
                 extra_params["_timbre_locked"] = timbre_meta
 
+        inpaint_inputs: list[ProvenanceInput] = []
+        if track.identity.artifact_sha256:
+            inpaint_inputs.append(
+                ProvenanceInput(kind="anchor", ref=f"{track.id}:identity", role="timbre_anchor", sha256=track.identity.artifact_sha256, range_bars=track.identity.anchor_range_bars)
+            )
+        for sib_id in sorted(extra_params.get("_context_stems", [])):
+            inpaint_inputs.append(ProvenanceInput(kind="sibling_stem", ref=sib_id, role="context_stem", range_bars=extra_params.get("_inpaint_window_bars")))
+        if eff_prompt:
+            inpaint_inputs.append(ProvenanceInput(kind="prompt", ref=eff_prompt, role="inpaint_prompt"))
+        if eff_lyrics:
+            inpaint_inputs.append(ProvenanceInput(kind="prompt", ref=eff_lyrics, role="lyrics"))
+        inpaint_meta = res.extra_artifacts.get("metadata", {}) if isinstance(res.extra_artifacts, dict) else {}
+        inpaint_prov = Provenance(
+            operation="inpaint_region",
+            producer=res.adapter,
+            model=str(inpaint_meta.get("config_path") or res.params.get("config_path") or res.params.get("backend") or "") or None,
+            lora=str(res.params.get("lora_path") or inpaint_meta.get("lora_path") or "") or None,
+            inputs=inpaint_inputs,
+            params={
+                **{k: v for k, v in (params or {}).items() if not str(k).startswith("_")},
+                **{k: v for k, v in res.params.items() if not str(k).startswith("_")},
+                "track_id": track.id,
+                "bars": [start_bar, end_bar],
+                "context_bars": context_bars,
+                "lock_timbre": bool(lock_timbre),
+            },
+            seed=res.seed,
+            created_at=_utc_now(),
+        )
+
         return self._commit_region_patch(
             track,
             start_bar,
@@ -1412,6 +1681,7 @@ class Project:
             take_params={**res.params, **extra_params},
             seed=res.seed,
             crossfade_ms=crossfade_ms,
+            provenance=inpaint_prov,
         )
 
     def lock_timbre(
@@ -1441,6 +1711,21 @@ class Project:
                 timbre_params=params,
             )
 
+        timbre_inputs: list[ProvenanceInput] = []
+        if anchor_audio_path is not None:
+            timbre_inputs.append(ProvenanceInput(kind="external_file", ref=str(anchor_audio_path), role="timbre_anchor"))
+        elif track.identity.artifact_sha256:
+            timbre_inputs.append(
+                ProvenanceInput(kind="anchor", ref=f"{track.id}:identity", role="timbre_anchor", sha256=track.identity.artifact_sha256, range_bars=track.identity.anchor_range_bars)
+            )
+        timbre_prov = Provenance(
+            operation="lock_timbre",
+            producer=timbre_meta["timbre_adapter"],
+            inputs=timbre_inputs,
+            params={**dict(timbre_meta["timbre_params"]), "track_id": track.id, "bars": [start_bar, end_bar]},
+            created_at=_utc_now(),
+        )
+
         return self._commit_region_patch(
             track,
             start_bar,
@@ -1453,6 +1738,7 @@ class Project:
             },
             seed=None,
             crossfade_ms=crossfade_ms,
+            provenance=timbre_prov,
         )
 
     def select_take(self, track_id: str, clip_id: str, take_id: str) -> Clip:
@@ -1507,6 +1793,14 @@ class Project:
                 parent_take_id=old_tid,
                 created_at=_utc_now(),
                 metrics=compute_metrics(left_arr, self.data.sample_rate),
+                provenance=Provenance(
+                    operation="split_clip",
+                    producer="daw_core",
+                    inputs=[ProvenanceInput(kind="take", ref=old_tid, role="split_source", sha256=old_take.artifact_sha256, range_bars=[clip.start_bar, clip.end_bar])],
+                    params={"track_id": track.id, "split_bar": split_bar, "side": "left", "bars": [clip.start_bar, split_bar]},
+                    seed=old_take.seed,
+                    created_at=_utc_now(),
+                ),
             )
             self.data.takes[r_id] = Take(
                 id=r_id,
@@ -1519,6 +1813,14 @@ class Project:
                 parent_take_id=old_tid,
                 created_at=_utc_now(),
                 metrics=compute_metrics(right_arr, self.data.sample_rate),
+                provenance=Provenance(
+                    operation="split_clip",
+                    producer="daw_core",
+                    inputs=[ProvenanceInput(kind="take", ref=old_tid, role="split_source", sha256=old_take.artifact_sha256, range_bars=[clip.start_bar, clip.end_bar])],
+                    params={"track_id": track.id, "split_bar": split_bar, "side": "right", "bars": [split_bar, clip.end_bar]},
+                    seed=old_take.seed,
+                    created_at=_utc_now(),
+                ),
             )
             left_takes.append(l_id)
             right_takes.append(r_id)
@@ -1600,6 +1902,26 @@ class Project:
             ],
             "gain_db": gain_db,
         }
+        comp_inputs: list[ProvenanceInput] = []
+        for sc in source.clips:
+            if sc.overlaps(span_start_bar, span_end_bar):
+                stk = self.data.takes.get(sc.active_take_id)
+                comp_inputs.append(
+                    ProvenanceInput(
+                        kind="take",
+                        ref=sc.active_take_id,
+                        role="comp_source",
+                        sha256=stk.artifact_sha256 if stk else None,
+                        range_bars=[sc.start_bar, sc.end_bar],
+                    )
+                )
+        comp_prov = Provenance(
+            operation="comp_region",
+            producer="comp",
+            inputs=comp_inputs,
+            params={**take_meta, "target_track_id": target.id, "crossfade_ms": crossfade_ms, "pin": bool(pin)},
+            created_at=_utc_now(),
+        )
 
         # Exact bar-aligned region: delegate to _commit_region_patch (handles enclosing clip or new clip)
         if start_beat == 1.0 and end_beat == 1.0:
@@ -1628,6 +1950,7 @@ class Project:
                     take_params={**take_meta, "_spliced_bars": [span_start_bar, span_end_bar], "_crossfade_ms": crossfade_ms},
                     seed=None,
                     crossfade_ms=0.0,
+                    provenance=comp_prov,
                 )
             else:
                 take = self._commit_region_patch(
@@ -1639,6 +1962,7 @@ class Project:
                     take_params=take_meta,
                     seed=None,
                     crossfade_ms=crossfade_ms,
+                    provenance=comp_prov,
                 )
         else:
             # Sub-bar (beat-precise) comp: splice directly into enclosing/union span on target track
@@ -1661,6 +1985,9 @@ class Project:
                     self.data, target, enclosing.start_bar, enclosing.end_bar, self.store
                 )
                 take_id = _new_id("take")
+                sub_inputs = list(comp_inputs) + [
+                    ProvenanceInput(kind="take", ref=prev_take.id, role="spliced_base", sha256=prev_take.artifact_sha256)
+                ]
                 take = Take(
                     id=take_id,
                     artifact_sha256=digest,
@@ -1672,6 +1999,13 @@ class Project:
                     parent_take_id=prev_take.id,
                     created_at=_utc_now(),
                     metrics=compute_metrics(spliced, self.data.sample_rate),
+                    provenance=Provenance(
+                        operation="comp_region",
+                        producer="comp",
+                        inputs=sub_inputs,
+                        params=dict(comp_prov.params),
+                        created_at=_utc_now(),
+                    ),
                 )
                 self.data.takes[take_id] = take
                 enclosing.takes.append(take_id)
@@ -1700,6 +2034,7 @@ class Project:
                     take_params={**take_meta, "_crossfade_ms": crossfade_ms},
                     seed=None,
                     crossfade_ms=0.0,
+                    provenance=comp_prov,
                 )
 
         if pin:
@@ -1748,9 +2083,27 @@ class Project:
         stem_outputs: dict[str, str] = {}
 
         out = Path(output_path) if output_path else self.bounces_dir / f"mix-rev-{self.data.revision:04d}.wav"
+        bounce_inputs: list[ProvenanceInput] = []
+        tracks_mix_snapshot: dict[str, Any] = {}
+        any_solo = any(t.mix.solo for t in self.data.tracks)
         for track in self.data.tracks:
             ta = self.assemble_track_audio(track, start_bar, end_bar)
             tracks_audio.append((ta, track.mix))
+            active_in_mix = (track.mix.solo if any_solo else not track.mix.mute)
+            tracks_mix_snapshot[track.id] = {**track.mix.to_dict(), "active_in_mix": active_in_mix}
+            if active_in_mix:
+                for clip in track.clips:
+                    if clip.overlaps(start_bar, end_bar):
+                        tk = self.data.takes.get(clip.active_take_id)
+                        bounce_inputs.append(
+                            ProvenanceInput(
+                                kind="take",
+                                ref=clip.active_take_id,
+                                role=f"track:{track.id}",
+                                sha256=tk.artifact_sha256 if tk else None,
+                                range_bars=[clip.start_bar, clip.end_bar],
+                            )
+                        )
             if export_stems:
                 stem_path = out.parent / f"{out.stem}-{track.id}{out.suffix}"
                 write_audio_file(stem_path, ta, self.data.sample_rate)
@@ -1758,11 +2111,182 @@ class Project:
 
         mixed = bounce_tracks(tracks_audio, total_samples)
         write_audio_file(out, mixed, self.data.sample_rate)
+        bounce_metrics = compute_metrics(mixed, self.data.sample_rate)
+        bounce_prov = Provenance(
+            operation="bounce",
+            producer="daw_core",
+            inputs=bounce_inputs,
+            params={
+                "bars": [start_bar, end_bar],
+                "export_stems": bool(export_stems),
+                "revision": int(self.data.revision),
+                "tracks_mix": tracks_mix_snapshot,
+            },
+            created_at=_utc_now(),
+        )
+        prov_sidecar = out.with_suffix(out.suffix + ".provenance.json")
+        prov_sidecar.write_text(
+            json.dumps(
+                {
+                    "output": str(out),
+                    "project_id": self.data.id,
+                    "project_name": self.data.name,
+                    "revision": int(self.data.revision),
+                    "bars": [start_bar, end_bar],
+                    "metrics": bounce_metrics,
+                    "stems": stem_outputs,
+                    "provenance": bounce_prov.to_dict(),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.data.bounces.append(
+            {
+                "output": str(out),
+                "provenance_file": str(prov_sidecar),
+                "bars": [start_bar, end_bar],
+                "revision": int(self.data.revision),
+                "provenance": bounce_prov.to_dict(),
+            }
+        )
         return {
             "output": str(out),
             "bars": [start_bar, end_bar],
-            "metrics": compute_metrics(mixed, self.data.sample_rate),
+            "metrics": bounce_metrics,
             "stems": stem_outputs,
+            "provenance": bounce_prov.to_dict(),
+            "provenance_file": str(prov_sidecar),
+        }
+
+    # ── Universal Provenance & Lineage Queries ─────────────────────────
+
+    def _effective_take_provenance(self, take: Take) -> dict[str, Any]:
+        """Return explicit provenance dict for a take, or synthesize one for legacy takes."""
+        if take.provenance is not None:
+            return take.provenance.to_dict()
+        inputs: list[dict[str, Any]] = []
+        if take.parent_take_id:
+            ptk = self.data.takes.get(take.parent_take_id)
+            inputs.append(
+                ProvenanceInput(
+                    kind="take",
+                    ref=take.parent_take_id,
+                    role="parent",
+                    sha256=ptk.artifact_sha256 if ptk else None,
+                ).to_dict()
+            )
+        clean_params = {k: v for k, v in take.params.items() if not str(k).startswith("_")}
+        return Provenance(
+            operation="legacy_take",
+            producer=take.adapter,
+            model=str(take.params.get("config_path") or take.params.get("backend") or "") or None,
+            lora=str(take.params.get("lora_path") or "") or None,
+            inputs=[ProvenanceInput.from_dict(i) for i in inputs],
+            params=clean_params,
+            seed=take.seed,
+            created_at=take.created_at,
+        ).to_dict()
+
+    def trace_lineage(self, take_id: str, *, max_depth: int = 16) -> dict[str, Any]:
+        """Recursively trace the provenance lineage DAG of a take back to all source inputs."""
+        if take_id not in self.data.takes:
+            raise KeyError(f"Unknown take_id: {take_id!r}")
+
+        def _walk(tid: str, depth: int, seen: set[str]) -> dict[str, Any]:
+            tk = self.data.takes[tid]
+            prov = self._effective_take_provenance(tk)
+            node: dict[str, Any] = {
+                "take_id": tk.id,
+                "artifact_sha256": tk.artifact_sha256,
+                "adapter": tk.adapter,
+                "seed": tk.seed,
+                "created_at": tk.created_at,
+                "provenance": prov,
+                "ancestors": [],
+            }
+            if depth >= max_depth:
+                return node
+            parent_ids: list[str] = []
+            if tk.parent_take_id and tk.parent_take_id in self.data.takes:
+                parent_ids.append(tk.parent_take_id)
+            for inp in prov.get("inputs", []):
+                if inp.get("kind") == "take":
+                    ref = str(inp.get("ref", ""))
+                    if ref in self.data.takes and ref not in parent_ids:
+                        parent_ids.append(ref)
+            for pid in parent_ids:
+                if pid in seen:
+                    node["ancestors"].append({"take_id": pid, "cycle": True})
+                else:
+                    node["ancestors"].append(_walk(pid, depth + 1, seen | {pid}))
+            return node
+
+        return _walk(take_id, 0, {take_id})
+
+    def get_provenance(
+        self,
+        *,
+        take_id: str | None = None,
+        clip_id: str | None = None,
+        track_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect provenance for a specific take, clip, track, or the entire project."""
+        if take_id is not None:
+            return {"kind": "take", "lineage": self.trace_lineage(take_id)}
+
+        if clip_id is not None:
+            for tr in self.data.tracks:
+                for cl in tr.clips:
+                    if cl.id == clip_id:
+                        return {
+                            "kind": "clip",
+                            "track_id": tr.id,
+                            "clip_id": cl.id,
+                            "bars": [cl.start_bar, cl.end_bar],
+                            "active_take_id": cl.active_take_id,
+                            "lineage": self.trace_lineage(cl.active_take_id),
+                            "all_takes": [
+                                {
+                                    "take_id": tid,
+                                    "active": tid == cl.active_take_id,
+                                    "provenance": self._effective_take_provenance(self.data.takes[tid]),
+                                }
+                                for tid in cl.takes
+                                if tid in self.data.takes
+                            ],
+                        }
+            raise KeyError(f"Unknown clip_id: {clip_id!r}")
+
+        if track_id is not None:
+            tr = self.data.get_track(track_id)
+            return {
+                "kind": "track",
+                "track_id": tr.id,
+                "name": tr.name,
+                "role": tr.role,
+                "identity_provenance": tr.identity.provenance.to_dict() if tr.identity.provenance else None,
+                "symbolic_provenance": tr.symbolic.provenance.to_dict() if tr.symbolic.provenance else None,
+                "clips": [
+                    {
+                        "clip_id": cl.id,
+                        "bars": [cl.start_bar, cl.end_bar],
+                        "active_take_id": cl.active_take_id,
+                        "provenance": self._effective_take_provenance(self.data.takes[cl.active_take_id]),
+                    }
+                    for cl in tr.clips
+                    if cl.active_take_id in self.data.takes
+                ],
+            }
+
+        return {
+            "kind": "project",
+            "project_id": self.data.id,
+            "name": self.data.name,
+            "revision": int(self.data.revision),
+            "project_provenance": self.data.provenance.to_dict() if self.data.provenance else None,
+            "tracks": [self.get_provenance(track_id=tr.id) for tr in self.data.tracks],
+            "bounces": list(self.data.bounces),
         }
 
     def export_abc(

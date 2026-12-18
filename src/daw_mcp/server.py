@@ -392,6 +392,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {"revision": {"type": "integer", "minimum": 1}},
         },
     },
+    {
+        "name": "get_provenance",
+        "description": "Inspect full origin/lineage provenance (producer, model, LoRA, inputs, parameters, ancestors) for a take, clip, track, or the entire project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "take_id": {"type": "string"},
+                "clip_id": {"type": "string"},
+                "track_id": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -419,7 +431,13 @@ class DawMCPServer:
                 "uri": "daw://project/takes",
                 "name": "Project Takes",
                 "mimeType": "application/json",
-                "description": "All immutable takes with adapters, seeds, parent lineage, and audio metrics for A/B comparison.",
+                "description": "All immutable takes with adapters, seeds, parent lineage, provenance, and audio metrics for A/B comparison.",
+            },
+            {
+                "uri": "daw://project/provenance",
+                "name": "Project Provenance",
+                "mimeType": "application/json",
+                "description": "Full project provenance graph covering tracks, identities, symbolic lanes, clips, takes, and bounces.",
             },
         ]
         for track in self.project.data.tracks:
@@ -454,6 +472,16 @@ class DawMCPServer:
         if uri == "daw://project/takes":
             takes_dict = {tid: t.to_dict() for tid, t in self.project.data.takes.items()}
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(takes_dict, indent=2)}]}
+        if uri == "daw://project/provenance":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(self.project.get_provenance(), indent=2, ensure_ascii=False),
+                    }
+                ]
+            }
         if uri.startswith("daw://track/") and uri.endswith("/symbolic"):
             track_id = uri[len("daw://track/") : -len("/symbolic")]
             track = self.project.data.get_track(track_id)
@@ -711,6 +739,12 @@ class DawMCPServer:
         if name == "checkout_revision":
             res = p.checkout_revision(int(args["revision"]))
             return {**res, "status": p.status()}
+        if name == "get_provenance":
+            return p.get_provenance(
+                take_id=args.get("take_id"),
+                clip_id=args.get("clip_id"),
+                track_id=args.get("track_id"),
+            )
         raise KeyError(f"Unknown tool: {name!r}")
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
