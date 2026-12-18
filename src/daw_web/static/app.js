@@ -948,6 +948,8 @@
     elChordsInput.value = (p.chords || [])
       .map((c) => (Math.abs(c.beat - 1) < 0.01 ? `${c.bar}:${c.symbol}` : `${c.bar}.${c.beat}:${c.symbol}`))
       .join(" ");
+    const elProjBars = document.getElementById("proj-bars");
+    if (elProjBars) elProjBars.value = String(totalBarsCount());
 
     if (!state.selectedTrackId || !p.tracks.some((t) => t.id === state.selectedTrackId)) {
       state.selectedTrackId = p.tracks.length ? p.tracks[0].id : null;
@@ -2378,6 +2380,53 @@
     showToast(`Redid to rev ${res.revision}`);
     await refreshProject(true);
   });
+
+  const elProjBarsInput = document.getElementById("proj-bars");
+  const btnSetBars = document.getElementById("btn-set-bars");
+  async function applyProjectBars() {
+    if (!state.project || !elProjBarsInput) return;
+    const targetBars = Math.max(4, Math.min(256, parseInt(elProjBarsInput.value, 10) || 16));
+    const targetEnd = targetBars + 1;
+    const curSecs = (state.project.sections || []).map((s) => ({
+      name: s.name,
+      start_bar: s.start_bar,
+      end_bar: s.end_bar,
+    }));
+    let nextSecs;
+    if (curSecs.length === 0) {
+      nextSecs = [{ name: "Main", start_bar: 1, end_bar: targetEnd }];
+    } else if (curSecs.length === 1 && curSecs[0].start_bar === 1) {
+      nextSecs = [{ name: curSecs[0].name, start_bar: 1, end_bar: targetEnd }];
+    } else {
+      const lastEnd = Math.max(...curSecs.map((s) => s.end_bar));
+      if (targetEnd > lastEnd) {
+        nextSecs = curSecs.concat([{ name: "Part", start_bar: lastEnd, end_bar: targetEnd }]);
+      } else {
+        nextSecs = curSecs
+          .filter((s) => s.start_bar < targetEnd)
+          .map((s) => ({ ...s, end_bar: Math.min(s.end_bar, targetEnd) }));
+        if (nextSecs.length === 0) {
+          nextSecs = [{ name: "Main", start_bar: 1, end_bar: targetEnd }];
+        }
+      }
+    }
+    await api("/api/sections", {
+      method: "POST",
+      body: JSON.stringify({ sections: nextSecs }),
+    });
+    showToast(`Timeline set to ${targetBars} bars`);
+    await refreshProject(false);
+    drawPianoRoll();
+  }
+  if (btnSetBars) btnSetBars.addEventListener("click", () => applyProjectBars());
+  if (elProjBarsInput) {
+    elProjBarsInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyProjectBars();
+      }
+    });
+  }
 
   document.getElementById("btn-add-track").addEventListener("click", async () => {
     const id = window.prompt("New track ID (e.g. synth, lead_vocal, bass):", "synth");

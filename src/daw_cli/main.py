@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from daw_adapters import default_registry
-from daw_core import ChordEvent, Project
+from daw_core import ChordEvent, Project, Section
 
 
 def _parse_chord_spec(project: Project, spec: str) -> list[ChordEvent]:
@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--name", default="Untitled")
     c.add_argument("--bpm", type=float, default=120.0)
     c.add_argument("--key", default="C")
+    c.add_argument("--bars", type=int, default=None, help="Initial timeline length in bars (e.g. 16 or 32)")
 
     c = sub.add_parser("status", help="Show project overview, pins, clips, and staleness")
     c.add_argument("project", type=Path)
@@ -185,6 +186,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "init":
         proj = Project.init(args.project, name=args.name, bpm=args.bpm, key=args.key, registry=reg)
+        if args.bars and args.bars >= 1:
+            proj.set_sections([Section(name="Main", start_bar=1, end_bar=int(args.bars) + 1)])
+            proj.save()
         print(json.dumps(proj.status(), indent=2))
         return 0
 

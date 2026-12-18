@@ -41,6 +41,11 @@
           <option value="half">½ Beat</option>
         </select>
       </div>
+      <div class="range-box" title="Timeline length in bars (set 16, 32, 64…)">
+        <span>Bars</span>
+        <input id="proj-bars" type="number" min="4" max="256" step="4" value="16" style="width:46px;" title="Total bars in project" />
+        <button id="btn-set-bars" class="btn btn-xs" title="Set timeline bar count">Set</button>
+      </div>
       <div class="range-box" title="Timeline zoom (or Ctrl+Wheel)">
         <span>Zoom</span>
         <input id="zoom-slider" type="range" min="1" max="4" step="0.25" value="1" class="slider-mini" />

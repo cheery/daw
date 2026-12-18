@@ -87,6 +87,7 @@ class DawWebApp:
         name: str = "Untitled",
         bpm: float = 120.0,
         key: str = "C",
+        bars: int | None = None,
     ) -> None:
         self.project_root = Path(project_path)
         self.registry = registry or default_registry()
@@ -96,6 +97,9 @@ class DawWebApp:
             self._project = Project.init(
                 self.project_root, name=name, bpm=bpm, key=key, registry=self.registry
             )
+            if bars and bars >= 1:
+                self._project.set_sections([Section(name="Main", start_bar=1, end_bar=int(bars) + 1)])
+                self._project.save()
         else:
             self._project = Project.open(self.project_root, registry=self.registry)
         self._manifest_mtime_ns = self._read_mtime_ns()
@@ -987,6 +991,7 @@ def create_server(
     name: str = "Untitled",
     bpm: float = 120.0,
     key: str = "C",
+    bars: int | None = None,
 ) -> DawHTTPServer:
     app = DawWebApp(
         project_path,
@@ -995,6 +1000,7 @@ def create_server(
         name=name,
         bpm=bpm,
         key=key,
+        bars=bars,
     )
     return DawHTTPServer((host, port), app)
 
@@ -1008,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default="Untitled")
     parser.add_argument("--bpm", type=float, default=120.0)
     parser.add_argument("--key", default="C")
+    parser.add_argument("--bars", type=int, default=16, help="Initial timeline length in bars when creating a new project")
     args = parser.parse_args(argv)
 
     server = create_server(
@@ -1018,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
         name=args.name,
         bpm=args.bpm,
         key=args.key,
+        bars=args.bars,
     )
     actual_host, actual_port = server.server_address
     print(f"daw-web serving {args.project} at http://{actual_host}:{actual_port}/", flush=True)
