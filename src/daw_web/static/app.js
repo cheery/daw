@@ -35,6 +35,7 @@
     prRowH: 18,     // vertical semitone row height in CSS px (10..30)
     prClipboard: null, // { spanBars, notes: [{ relTick, duration_ticks, pitch, velocity }] }
     prDrag: null,   // { mode: 'move' | 'resize', note, origStartTick, origDurTicks, origPitch, startX, startY }
+    lyricGenSeed: 0,
     audioClipboard: null, // { trackId, trackName, startBar, endBar }
     // WebAudio playback engine
     audioCtx: null,
@@ -706,11 +707,16 @@
       }
     }
 
-    // Draw notes
+    // Draw notes (with optional syllable label from note._syllable or state.symbolic.lyrics)
     const track = state.project.tracks.find((t) => t.id === state.selectedTrackId);
     const color = (track && ROLE_COLORS[track.role]) || "#38bdf8";
     const ppq = state.project.ppq || 960;
     const ticksPerBar = ppq * 4;
+    const lyricAtTick = new Map();
+    for (const l of state.symbolic.lyrics || []) {
+      const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
+      if (tk !== undefined && l.text) lyricAtTick.set(tk, l.text);
+    }
     for (const n of state.symbolic.notes || []) {
       if (n.pitch < state.prMinPitch || n.pitch > state.prMaxPitch) continue;
       const x = keyW + (n.start_tick / ticksPerBar) * barW;
@@ -721,10 +727,12 @@
       ctx.strokeStyle = "#0b0e14";
       ctx.lineWidth = 1 * dpr;
       ctx.strokeRect(x + 1, y + 1, nw - 2, Math.max(3, rowH - 2));
-      if (m.rowH >= 14 && nw >= 22 * dpr) {
+      const syl = n._syllable || lyricAtTick.get(n.start_tick) || "";
+      if (m.rowH >= 13 && nw >= 18 * dpr) {
         ctx.fillStyle = "#0b0e14";
         ctx.font = `700 ${Math.min(10, m.rowH * 0.58) * dpr}px ui-monospace, monospace`;
-        ctx.fillText(`${NOTE_NAMES[n.pitch % 12]}${Math.floor(n.pitch / 12) - 1}`, x + 3 * dpr, y + rowH - 3 * dpr);
+        const pitchLbl = `${NOTE_NAMES[n.pitch % 12]}${Math.floor(n.pitch / 12) - 1}`;
+        ctx.fillText(syl || pitchLbl, x + 3 * dpr, y + rowH - 3 * dpr);
       }
     }
 
@@ -1420,6 +1428,10 @@
         start_bar: state.selStart,
         end_bar: state.selEnd,
         notes: regionNotes,
+        lyrics: (state.symbolic.lyrics || []).filter((l) => {
+          const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
+          return tk >= t0 && tk < t1;
+        }),
       }),
     });
     showToast(`Saved ${regionNotes.length} notes in bars [${state.selStart}..${state.selEnd})`);
@@ -1622,11 +1634,334 @@
     );
   }
 
+  // ── Lyrics -> Guide Notes Generator (Finnish-aware syllabifier + contour) ──
+
+  const FI_VOWELS = new Set(["a", "e", "i", "o", "u", "y", "ä", "ö", "å"]);
+  const FI_DIPHTHONGS = new Set([
+    "ai", "ei", "oi", "ui", "yi", "äi", "öi",
+    "au", "eu", "iu", "ou",
+    "ey", "iy", "äy", "öy",
+    "ie", "uo", "yö",
+  ]);
+  const NOTE_PC_MAP = {
+    C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5,
+    "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11, H: 11,
+  };
+
+  function syllabifyWord(rawWord, lang = "fi") {
+    const clean = rawWord.replace(/^[^a-zA-ZäöåÄÖÅéèêüÜßñÑ]+|[^a-zA-ZäöåÄÖÅéèêüÜßñÑ]+$/g, "");
+    if (!clean) return [];
+    const lower = clean.toLowerCase();
+    const isV = (ch) => FI_VOWELS.has(ch) || ch === "é" || ch === "è" || ch === "ü";
+    const nuclei = [];
+    let i = 0;
+    while (i < lower.length) {
+      if (!isV(lower[i])) {
+        i++;
+        continue;
+      }
+      const start = i;
+      if (i + 1 < lower.length && isV(lower[i + 1])) {
+        const pair = lower[i] + lower[i + 1];
+        const sameV = lower[i] === lower[i + 1];
+        if (sameV || (lang === "fi" ? FI_DIPHTHONGS.has(pair) : true)) {
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } else {
+        i += 1;
+      }
+      nuclei.push([start, i]);
+    }
+    if (nuclei.length <= 1) return [clean];
+    const parts = [];
+    let prevCut = 0;
+    for (let k = 0; k < nuclei.length - 1; k++) {
+      const endA = nuclei[k][1];
+      const startB = nuclei[k + 1][0];
+      const cut = startB === endA ? endA : startB - 1;
+      parts.push(clean.slice(prevCut, cut));
+      prevCut = cut;
+    }
+    parts.push(clean.slice(prevCut));
+    return parts.filter(Boolean);
+  }
+
+  function parseKeyScale(keyStr) {
+    const m = String(keyStr || "C").trim().match(/^([A-GH][#b]?)(m|min|minor)?/i);
+    const rootName = m ? m[1][0].toUpperCase() + (m[1][1] || "") : "C";
+    const rootPc = NOTE_PC_MAP[rootName] !== undefined ? NOTE_PC_MAP[rootName] : 0;
+    const isMinor = !!(m && m[2]);
+    const intervals = isMinor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+    return { rootPc, isMinor, intervals };
+  }
+
+  function buildScaleNotes(rootPc, intervals, loMidi, hiMidi) {
+    const out = [];
+    for (let midi = loMidi; midi <= hiMidi; midi++) {
+      const rel = ((midi - rootPc) % 12 + 12) % 12;
+      if (intervals.includes(rel)) out.push(midi);
+    }
+    return out.length ? out : [60, 62, 64, 67, 69];
+  }
+
+  function chordTonesAtTick(tick, fallbackRootPc, fallbackMinor) {
+    const chords = (state.project && state.project.chords) || [];
+    let active = null;
+    for (const c of chords) {
+      if (c.tick <= tick) active = c;
+      else break;
+    }
+    if (!active || !active.symbol) {
+      return fallbackMinor
+        ? [fallbackRootPc, (fallbackRootPc + 3) % 12, (fallbackRootPc + 7) % 12]
+        : [fallbackRootPc, (fallbackRootPc + 4) % 12, (fallbackRootPc + 7) % 12];
+    }
+    const m = String(active.symbol).trim().match(/^([A-GH][#b]?)(m(?!aj)|min|dim|aug)?/i);
+    const rn = m ? m[1][0].toUpperCase() + (m[1][1] || "") : "C";
+    const pc = NOTE_PC_MAP[rn] !== undefined ? NOTE_PC_MAP[rn] : fallbackRootPc;
+    const qual = m && m[2] ? m[2].toLowerCase() : "";
+    if (qual.startsWith("dim")) return [pc, (pc + 3) % 12, (pc + 6) % 12];
+    if (qual.startsWith("m")) return [pc, (pc + 3) % 12, (pc + 7) % 12];
+    return [pc, (pc + 4) % 12, (pc + 7) % 12];
+  }
+
+  function generateNotesFromLyrics() {
+    if (!state.project || !state.selectedTrackId) {
+      showToast("Valitse ensin raita", true);
+      return;
+    }
+    const siLyricsEl = document.getElementById("si-lyrics");
+    const siLangEl = document.getElementById("si-lang");
+    const siStyleEl = document.getElementById("si-lyric-style");
+    const raw = (siLyricsEl && siLyricsEl.value.trim()) || (elAiLyrics && elAiLyrics.value.trim()) || "";
+    if (!raw) {
+      showToast("Kirjoita ensin sanat Lyrics-kenttään!", true);
+      return;
+    }
+    const lang = (siLangEl && siLangEl.value) || "fi";
+    const caption = (elSiCaption && elSiCaption.value) || "";
+    const stylePick = (siStyleEl && siStyleEl.value) || "auto";
+    const isSpoken =
+      stylePick === "spoken" ||
+      (stylePick === "auto" && /\b(spoken|speech|talking|narration|rap)\b/i.test(caption));
+    const isMale = /\b(male|baritone|tenor|man)\b/i.test(caption) && !/\bfemale\b/i.test(caption);
+
+    const rawPhrases = raw
+      .split(/\s*(?:\/|\r?\n)\s*/)
+      .map((s) => s.replace(/\[[^\]]*\]/g, "").trim())
+      .filter(Boolean);
+
+    const tokens = [];
+    rawPhrases.forEach((phrase, pIdx) => {
+      const words = phrase.split(/\s+/).filter(Boolean);
+      const phraseStartIdx = tokens.length;
+      words.forEach((w) => {
+        const punctMatch = w.match(/([.,!?;:]+)$/);
+        const punct = punctMatch ? punctMatch[1] : "";
+        const syls = syllabifyWord(w, lang);
+        syls.forEach((s, sIdx) => {
+          const isLong = /([aeiouyäöå])\1/i.test(s) || (sIdx === syls.length - 1 && punct !== "");
+          tokens.push({
+            text: sIdx < syls.length - 1 ? `${s}-` : s,
+            rawSyl: s,
+            wordStart: sIdx === 0,
+            wordEnd: sIdx === syls.length - 1,
+            isLong,
+            phraseIdx: pIdx,
+            phraseStart: false,
+            phraseEnd: false,
+            punct: sIdx === syls.length - 1 ? punct : "",
+          });
+        });
+      });
+      if (tokens.length > phraseStartIdx) {
+        tokens[phraseStartIdx].phraseStart = true;
+        tokens[tokens.length - 1].phraseEnd = true;
+      }
+    });
+
+    if (!tokens.length) {
+      showToast("Lyriikoista ei löytynyt tavutettavia sanoja", true);
+      return;
+    }
+
+    const sb = state.selStart;
+    const eb = state.selEndBeat > 1.0 ? state.selEnd + 1 : state.selEnd;
+    const availBeats = Math.max(2, (eb - sb) * 4);
+    const ppq = state.project.ppq || 960;
+    const t0 = (sb - 1) * ppq * 4;
+    const t1 = (eb - 1) * ppq * 4;
+
+    const plan = [];
+    let cursor = 0.0;
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      let step;
+      if (isSpoken) {
+        step = tok.phraseEnd ? 0.85 : tok.isLong ? 0.6 : 0.45;
+      } else {
+        step = tok.phraseEnd ? 1.25 : tok.isLong ? 0.75 : 0.5;
+      }
+      const dur = Math.max(0.25, step * (isSpoken ? 0.92 : 0.94));
+      plan.push({ tok, startBeat: cursor, durBeat: dur });
+      cursor += step;
+      if (tok.phraseEnd && idx < tokens.length - 1) {
+        cursor += isSpoken ? 1.5 : 1.0;
+      } else if (tok.punct && /[,;:]/.test(tok.punct)) {
+        cursor += 0.5;
+      } else if (tok.punct && /[.!?]/.test(tok.punct) && idx < tokens.length - 1) {
+        cursor += 1.0;
+      }
+    }
+
+    const maxUsableBeats = Math.max(1.5, availBeats - (isSpoken ? 0.75 : 0.25));
+    let scale = 1.0;
+    if (cursor > maxUsableBeats) {
+      scale = maxUsableBeats / cursor;
+    } else if (!isSpoken && cursor < availBeats * 0.55) {
+      scale = Math.min(1.65, (availBeats * 0.82) / Math.max(0.5, cursor));
+    }
+
+    const { rootPc, isMinor, intervals } = parseKeyScale(state.project.key);
+    const seed = state.lyricGenSeed++;
+    let loMidi, hiMidi;
+    if (isSpoken) {
+      loMidi = isMale ? 48 : 57;
+      hiMidi = isMale ? 55 : 64;
+    } else {
+      loMidi = isMale ? 50 : 60;
+      hiMidi = isMale ? 64 : 76;
+    }
+    const scaleNotes = buildScaleNotes(rootPc, intervals, loMidi, hiMidi);
+    const midIdx = Math.floor(scaleNotes.length * (isSpoken ? 0.58 : 0.52));
+
+    const newNotes = [];
+    const newLyrics = [];
+    const stepTicks = ppq / 4;
+    let prevScaleIdx = midIdx;
+
+    for (let i = 0; i < plan.length; i++) {
+      const item = plan[i];
+      const tok = item.tok;
+      const relStartTicks = Math.round((item.startBeat * scale * ppq) / stepTicks) * stepTicks;
+      let durTicks = Math.max(stepTicks, Math.round((item.durBeat * scale * ppq) / stepTicks) * stepTicks);
+      const startTick = t0 + relStartTicks;
+      if (startTick >= t1 - stepTicks) break;
+
+      if (i + 1 < plan.length) {
+        const nextRelStart = Math.round((plan[i + 1].startBeat * scale * ppq) / stepTicks) * stepTicks;
+        const maxDur = nextRelStart - relStartTicks - Math.round(stepTicks * 0.15);
+        if (maxDur >= stepTicks) durTicks = Math.min(durTicks, maxDur);
+      }
+      durTicks = Math.min(durTicks, t1 - startTick);
+
+      let pitch;
+      let vel = tok.wordStart ? 100 : 88;
+
+      if (isSpoken) {
+        const phraseLen = tokens.filter((t) => t.phraseIdx === tok.phraseIdx).length;
+        const posInPhrase =
+          tokens.slice(0, i + 1).filter((t) => t.phraseIdx === tok.phraseIdx).length - 1;
+        const progress = phraseLen > 1 ? posInPhrase / (phraseLen - 1) : 0;
+        let idx = Math.round(
+          (scaleNotes.length - 1) * (0.72 - 0.55 * progress) + ((seed + tok.phraseIdx) % 2 === 1 ? 0.4 : 0)
+        );
+        if (tok.wordStart && !tok.phraseEnd) idx += 1;
+        if (tok.punct.includes("!")) {
+          idx = scaleNotes.length - 1;
+          vel = 112;
+        } else if (tok.punct.includes("?")) {
+          idx = Math.min(scaleNotes.length - 1, idx + 2);
+          vel = 102;
+        } else if (tok.phraseEnd) {
+          idx = Math.max(0, Math.min(1, idx - 1));
+          vel = 84;
+        }
+        idx = Math.max(0, Math.min(scaleNotes.length - 1, idx));
+        pitch = scaleNotes[idx];
+      } else {
+        const chordPcs = chordTonesAtTick(startTick, rootPc, isMinor);
+        const shape = (seed + tok.phraseIdx) % 3;
+        const phraseLen = tokens.filter((t) => t.phraseIdx === tok.phraseIdx).length;
+        const posInPhrase =
+          tokens.slice(0, i + 1).filter((t) => t.phraseIdx === tok.phraseIdx).length - 1;
+        const progress = phraseLen > 1 ? posInPhrase / (phraseLen - 1) : 0;
+        const arch =
+          shape === 0
+            ? Math.sin(progress * Math.PI) * 2.5
+            : shape === 1
+            ? (progress < 0.65 ? progress * 3.0 : (1 - progress) * 2.5)
+            : (0.7 - progress) * 2.5;
+        let targetIdx = Math.max(0, Math.min(scaleNotes.length - 1, Math.round(midIdx + arch)));
+        if (tok.wordStart || tok.phraseEnd) {
+          let bestIdx = targetIdx;
+          let bestDist = 99;
+          for (let sIdx = 0; sIdx < scaleNotes.length; sIdx++) {
+            if (!chordPcs.includes(scaleNotes[sIdx] % 12)) continue;
+            const d = Math.abs(sIdx - targetIdx);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = sIdx;
+            }
+          }
+          targetIdx = bestIdx;
+        } else {
+          const delta = Math.max(-2, Math.min(2, targetIdx - prevScaleIdx));
+          targetIdx = Math.max(0, Math.min(scaleNotes.length - 1, prevScaleIdx + delta));
+        }
+        if (tok.punct.includes("!")) vel = 114;
+        prevScaleIdx = targetIdx;
+        pitch = scaleNotes[targetIdx];
+      }
+
+      newNotes.push({
+        id: `lyr_${Date.now()}_${i}`,
+        start_tick: startTick,
+        duration_ticks: durTicks,
+        pitch,
+        velocity: vel,
+        _syllable: tok.text,
+      });
+      newLyrics.push({ start_tick: startTick, text: tok.text });
+    }
+
+    state.symbolic.notes = (state.symbolic.notes || [])
+      .filter((n) => n.start_tick < t0 || n.start_tick >= t1)
+      .concat(newNotes)
+      .sort((a, b) => a.start_tick - b.start_tick);
+    state.symbolic.lyrics = (state.symbolic.lyrics || [])
+      .filter((l) => {
+        const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
+        return tk < t0 || tk >= t1;
+      })
+      .concat(newLyrics)
+      .sort((a, b) => a.start_tick - b.start_tick);
+
+    drawPianoRoll();
+    centerPianoRollView(true);
+    const previewStr = newNotes.map((n) => n._syllable).join(" ");
+    showToast(
+      `Generated ${newNotes.length} ${isSpoken ? "spoken" : "melody"} notes [${sb}..${eb}): ${previewStr}`
+    );
+  }
+
+  const btnLyricsToNotes = document.getElementById("btn-lyrics-to-notes");
+  if (btnLyricsToNotes) {
+    btnLyricsToNotes.addEventListener("click", () => generateNotesFromLyrics());
+  }
+
   if (elSiPreset) {
     elSiPreset.addEventListener("change", () => {
       if (elSiCaption) elSiCaption.value = elSiPreset.value;
-      const isVoc = elSiPreset.value.includes("singing voice") || elSiPreset.value.includes("vocals");
+      const isSpoken = /spoken word|conversational speech|talking rhythm/i.test(elSiPreset.value);
+      const isVoc = !isSpoken && (elSiPreset.value.includes("singing voice") || elSiPreset.value.includes("vocals"));
       if (elSiCfg) elSiCfg.value = isVoc ? "2.5" : "2.0";
+      const siLoraScale = document.getElementById("si-lora-scale");
+      if (siLoraScale) {
+        siLoraScale.value = isSpoken ? "0.60" : isVoc ? "0.85" : "";
+      }
       const siLang = document.getElementById("si-lang");
       if (siLang && elSiPreset.value.includes("in finnish")) siLang.value = "fi";
       else if (siLang && elSiPreset.value.includes("in english")) siLang.value = "en";
@@ -1661,6 +1996,10 @@
       const t0 = (sb - 1) * ppq * 4;
       const t1 = (eb - 1) * ppq * 4;
       const regionNotes = (state.symbolic.notes || []).filter((n) => n.start_tick >= t0 && n.start_tick < t1);
+      const regionLyrics = (state.symbolic.lyrics || []).filter((l) => {
+        const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
+        return tk >= t0 && tk < t1;
+      });
 
       elSiRenderBtn.disabled = true;
       const startMs = Date.now();
@@ -1668,20 +2007,34 @@
       try {
         await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/symbolic`, {
           method: "POST",
-          body: JSON.stringify({ start_bar: sb, end_bar: eb, notes: regionNotes }),
+          body: JSON.stringify({ start_bar: sb, end_bar: eb, notes: regionNotes, lyrics: regionLyrics }),
         });
         const params = {
           caption: (elSiCaption && elSiCaption.value.trim()) || "solo expressive musical instrument",
           guidance_scale: parseFloat((elSiCfg && elSiCfg.value) || "2.0") || 2.0,
           steps: 40,
         };
+        const siLoraScaleEl = document.getElementById("si-lora-scale");
+        if (siLoraScaleEl && siLoraScaleEl.value.trim() !== "") {
+          const parsedScale = parseFloat(siLoraScaleEl.value);
+          if (!Number.isNaN(parsedScale) && parsedScale > 0) {
+            params.lora_scale = parsedScale;
+          }
+        }
         if (elSiRef && elSiRef.value) params.reference_audio = elSiRef.value;
         if (elSiLora && elSiLora.value) params.lora_path = elSiLora.value;
         const siLyricsEl = document.getElementById("si-lyrics");
         const siLangEl = document.getElementById("si-lang");
         const rawLyrics = (siLyricsEl && siLyricsEl.value.trim()) || (elAiLyrics && elAiLyrics.value.trim()) || "";
         if (rawLyrics) {
-          params.lyrics = rawLyrics.startsWith("[") ? rawLyrics : `[Verse]\n${rawLyrics}`;
+          const formattedLines = rawLyrics
+            .split(/\s*\/\s*/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .join("\n");
+          const isSpoken = /\b(spoken|speech|talking|narration|rap)\b/i.test(params.caption);
+          const defaultTag = isSpoken ? "[Spoken Word]" : "[Verse]";
+          params.lyrics = formattedLines.startsWith("[") ? formattedLines : `${defaultTag}\n${formattedLines}`;
           params.vocal_language = (siLangEl && siLangEl.value) || (elAiLang && elAiLang.value) || "fi";
         }
         await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/render`, {

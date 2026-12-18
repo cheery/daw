@@ -208,6 +208,8 @@
             <option value="solo rich warm brass horn section, expressive horns, clean studio recording, single instrument only">🎺 Brass Section</option>
             <option value="solo warm wooden clarinet, smooth woodwind only, clean studio recording">🎷 Clarinet</option>
             <option value="solo expressive female pop singing voice in finnish, clean dry studio acapella vocals only, no instruments">🎤 Finnish Vocals</option>
+            <option value="solo expressive female spoken word voice in finnish, natural conversational speech, talking rhythm, clear crisp finnish pronunciation, dry studio vocal only, no singing, no instruments">🎙️ Spoken Finnish (F)</option>
+            <option value="solo expressive male spoken word voice in finnish, natural conversational speech, talking rhythm, clear crisp finnish pronunciation, dry studio vocal only, no singing, no instruments">🎙️ Spoken Finnish (M)</option>
             <option value="solo expressive female alto pop singing voice in english, clean dry studio acapella vocals only, no instruments">🎤 English Vocals</option>
           </select>
           <input id="si-caption" type="text" class="select-ctrl" style="flex:1;min-width:140px;" value="solo expressive acoustic violin, bowed strings only, clean studio recording" title="Input 1: Timbre caption" />
@@ -217,6 +219,9 @@
           <select id="si-lora" class="select-mini" title="Super-Instrument LoRA adapter">
             <option value="">LoRA: Auto</option>
           </select>
+          <label title="LoRA melody-lock scale (auto: 1.0 inst / 0.85 singing; use 0.55–0.70 for natural spoken Finnish)">LoRA
+            <input id="si-lora-scale" type="number" min="0.2" max="1.2" step="0.05" value="" placeholder="auto" class="num-mini" style="width:52px;" />
+          </label>
           <label>CFG
             <input id="si-cfg" type="number" min="1.0" max="7.0" step="0.5" value="2.0" class="num-mini" style="width:46px;" title="Guidance scale (1.5-2.5 locks melody tightest)" />
           </label>
@@ -236,7 +241,13 @@
               <option value="unknown">auto</option>
             </select>
           </label>
-          <input id="si-lyrics" type="text" class="select-ctrl" style="flex:1;min-width:160px;" placeholder="Kirjoita laulun sanat tähän (jätä tyhjäksi instrumentaalille) — esim: Onko oikein kysyä miksi minut on tehty näin" title="Input 2: Lyrics sung along the Piano Roll melody" />
+          <input id="si-lyrics" type="text" class="select-ctrl" style="flex:1;min-width:160px;" placeholder="Sanat (käytä / rivinvaihtoon, esim: Olen kukkanen / Älä haista mua pliis)" title="Input 2: Lyrics sung or spoken along the Piano Roll melody (/ converts to line break)" />
+          <select id="si-lyric-style" class="select-mini" title="Nuottigeneraattorin tyyli (Auto tunnistaa Spoken/Singing captionista)">
+            <option value="auto" selected>Auto</option>
+            <option value="spoken">🎙 Spoken</option>
+            <option value="melody">🎵 Melody</option>
+          </select>
+          <button id="btn-lyrics-to-notes" class="btn btn-xs" title="Tavuta lyriikat ja generoi ohjausnuotit valitulle tahtialueelle (klikkaa uudelleen saadaksesi uuden variaation)">✨ Notes from Lyrics</button>
           <label style="white-space:nowrap;" title="Horizontal Piano Roll Zoom (or Ctrl+Wheel)">↔
             <input id="pr-zoom-x" type="range" min="1" max="10" step="0.25" value="2.5" style="width:72px;vertical-align:middle;" />
           </label>
