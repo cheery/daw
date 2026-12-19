@@ -655,6 +655,7 @@ class DawWebApp:
 
     def list_loras(self) -> dict[str, Any]:
         from daw_instrument.adapter import infer_config_path_from_lora, resolve_default_lora
+        from daw_instrument.lora_utils import LYRIC_ENCODER_LORA_SUBDIR, has_lyric_encoder_lora
 
         repo_root = Path(__file__).resolve().parents[2]
         loras_root = repo_root / "loras"
@@ -663,24 +664,29 @@ class DawWebApp:
         default_path = resolve_default_lora()
         default_name = ""
         priority = {
-            "stage4_fi_xl": 0,
-            "stage4_fi_xl_blend50": 1,
-            "stage3_fi_turbo": 2,
-            "stage3_fi_xl": 3,
-            "stage3_fi_xl_blend50": 4,
-            "stage2_xl_super": 5,
-            "stage2_turbo_super": 6,
-            "stage2_super": 7,
-            "stage1_super": 8,
-            "stage0_urmp": 9,
+            "stage5_fi_vocal_xl": 0,
+            "stage4_fi_xl": 1,
+            "stage4_fi_xl_blend50": 2,
+            "stage3_fi_turbo": 3,
+            "stage3_fi_xl": 4,
+            "stage3_fi_xl_blend50": 5,
+            "stage2_xl_super": 6,
+            "stage2_turbo_super": 7,
+            "stage2_super": 8,
+            "stage1_super": 9,
+            "stage0_urmp": 10,
         }
         if loras_root.is_dir():
             for cfg in sorted(loras_root.rglob("adapter_config.json")):
                 d = cfg.parent
+                if d.name == LYRIC_ENCODER_LORA_SUBDIR:
+                    continue
                 rel = str(d.relative_to(loras_root))
                 resolved = str(d.resolve())
                 cfg_name = infer_config_path_from_lora(d)
                 kind = "2B Turbo" if "turbo" in cfg_name else ("4B XL" if "-xl-" in cfg_name else "2B")
+                if has_lyric_encoder_lora(d):
+                    kind = f"{kind} • Vocal+LyricEnc"
                 if default_path and str(Path(default_path).resolve()) == resolved:
                     default_name = rel
                 loras.append({

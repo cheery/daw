@@ -24,14 +24,19 @@ _DEFAULT_PYTHON_CANDIDATES = (
     _REPO_ROOT / ".venvs" / "inpainter" / "bin" / "python",
     Path("/home/henri/miniforge3/envs/acestep/bin/python3"),
 )
+_DEFAULT_VOCAL_LORA_CANDIDATES = (
+    _REPO_ROOT / "loras" / "stage5_fi_vocal_xl",
+    _REPO_ROOT / "loras" / "stage4_fi_xl",
+    _REPO_ROOT / "loras" / "stage4_fi_xl_blend50",
+)
 _DEFAULT_LORA_CANDIDATES = (
+    _REPO_ROOT / "loras" / "stage2_xl_super",
+    _REPO_ROOT / "loras" / "stage2_turbo_super",
     _REPO_ROOT / "loras" / "stage4_fi_xl",
     _REPO_ROOT / "loras" / "stage4_fi_xl_blend50",
     _REPO_ROOT / "loras" / "stage3_fi_xl",
     _REPO_ROOT / "loras" / "stage3_fi_xl_blend50",
-    _REPO_ROOT / "loras" / "stage2_xl_super",
     _REPO_ROOT / "loras" / "stage3_fi_turbo",
-    _REPO_ROOT / "loras" / "stage2_turbo_super",
     _REPO_ROOT / "loras" / "stage2_super",
     _REPO_ROOT / "loras" / "stage1_super",
     _REPO_ROOT / "loras" / "stage0_urmp",
@@ -56,13 +61,14 @@ def infer_config_path_from_lora(lora_path: Path | str | None, default: str = "ac
     return default
 
 
-def resolve_default_lora(explicit: Path | str | None = None) -> str | None:
+def resolve_default_lora(explicit: Path | str | None = None, *, prefer_vocal: bool = False) -> str | None:
     if explicit is not None:
         return str(explicit)
     env_override = os.environ.get("SUPER_INSTRUMENT_LORA")
     if env_override:
         return env_override
-    for cand in _DEFAULT_LORA_CANDIDATES:
+    cands = (_DEFAULT_VOCAL_LORA_CANDIDATES + _DEFAULT_LORA_CANDIDATES) if prefer_vocal else _DEFAULT_LORA_CANDIDATES
+    for cand in cands:
         if (cand / "adapter_config.json").is_file():
             return str(cand)
     return None
@@ -164,12 +170,15 @@ class SuperInstrumentAdapter:
                 "Set SUPER_INSTRUMENT_PYTHON or INPAINTER_PYTHON."
             )
 
-        lora_path = req.params.get("lora_path") or self.default_lora_path
+        lyrics_text = str(req.params.get("lyrics") or " ".join(l.text for l in req.lyrics)).strip()
+        is_vocal_req = bool(lyrics_text) and lyrics_text != "[Instrumental]"
+        lora_path = req.params.get("lora_path") or (
+            resolve_default_lora(prefer_vocal=True) if is_vocal_req else self.default_lora_path
+        )
         ref_audio = req.params.get("reference_audio") or (
             str(req.context_audio["anchor"]) if "anchor" in req.context_audio else None
         )
         caption = str(req.params.get("caption") or req.identity.prompt or f"solo expressive {req.role}")
-        lyrics_text = str(req.params.get("lyrics") or " ".join(l.text for l in req.lyrics)).strip()
         vocal_language = str(req.params.get("vocal_language", "fi" if lyrics_text else "unknown"))
         cfg_path = str(req.params.get("config_path") or infer_config_path_from_lora(lora_path))
         is_xl = "xl" in cfg_path.lower()
@@ -199,12 +208,12 @@ class SuperInstrumentAdapter:
             take_tail=prefix_take_tail,
         )
 
-        # Smart defaults validated on 4B XL & 2B Turbo:
+        # Smart defaults validated on Stage 5 Dual-LoRA (4B XL) & 2B Turbo:
         # - Turbo uses 8 distilled steps, shift=3.0, CFG=1.0 (no double forward pass).
-        # - 4B XL uses 0.85 LoRA scale on vocals for cleaner native prosody and 1.0 on instruments.
-        default_lora_scale = 0.85 if ((is_xl or is_turbo) and lyrics_text) else 1.0
-        default_cfg = 1.0 if is_turbo else (2.5 if (ref_audio or prefix_samples > 0) else 2.0)
-        default_steps = 8 if is_turbo else 24
+        # - 4B XL vocals use 32 steps, 0.82 decoder scale, 1.0 lyric encoder scale, CFG=2.6.
+        default_lora_scale = 0.82 if ((is_xl or is_turbo) and is_vocal_req) else 1.0
+        default_cfg = 1.0 if is_turbo else (2.6 if (is_xl and is_vocal_req) else (2.5 if (ref_audio or prefix_samples > 0) else 2.0))
+        default_steps = 8 if is_turbo else (32 if (is_xl and is_vocal_req) else 24)
         default_shift = 3.0 if (is_xl or is_turbo) else 1.0
 
         bpm_val = 120.0
@@ -244,6 +253,7 @@ class SuperInstrumentAdapter:
                 "target_samples": int(req.duration_samples),
                 "lora_path": str(lora_path) if lora_path else None,
                 "lora_scale": float(req.params.get("lora_scale", default_lora_scale)),
+                "lyric_lora_scale": float(req.params.get("lyric_lora_scale", 1.0)),
                 "instruction": str(req.params.get("instruction", SUPER_INSTRUMENT_INSTRUCTION)),
                 "caption": caption,
                 "lyrics": lyrics_text or "[Instrumental]",

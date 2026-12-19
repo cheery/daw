@@ -1,0 +1,360 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1600" width="1600" height="1600">
+  <defs>
+    <!-- Deep Nordic Midnight Sky Gradient -->
+    <radialGradient id="skyBg" cx="50%" cy="41%" r="72%" fx="50%" fy="38%">
+      <stop offset="0%" stop-color="#1d183f"/>
+      <stop offset="42%" stop-color="#0f0e28"/>
+      <stop offset="78%" stop-color="#080918"/>
+      <stop offset="100%" stop-color="#04050c"/>
+    </radialGradient>
+
+    <!-- Crimson-Amber Synthwave Sun / Echo Core -->
+    <linearGradient id="sunGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffe17d"/>
+      <stop offset="32%" stop-color="#ff8a3d"/>
+      <stop offset="68%" stop-color="#ff2947"/>
+      <stop offset="100%" stop-color="#9e0b3e"/>
+    </linearGradient>
+
+    <!-- Ambient Halo Glow Behind Sun -->
+    <radialGradient id="sunAura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff3855" stop-opacity="0.58"/>
+      <stop offset="48%" stop-color="#ff6b35" stop-opacity="0.18"/>
+      <stop offset="76%" stop-color="#19d8d2" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#080918" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Cyan Synthwave Grid Horizon Glow -->
+    <linearGradient id="horizonGlow" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22f0e6" stop-opacity="0.45"/>
+      <stop offset="30%" stop-color="#163558" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#060712" stop-opacity="0.96"/>
+    </linearGradient>
+
+    <!-- Highway Center Beam -->
+    <linearGradient id="roadGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ff2b4a" stop-opacity="0.85"/>
+      <stop offset="40%" stop-color="#1b1438" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#070814" stop-opacity="1"/>
+    </linearGradient>
+
+    <!-- Electric Cyan Waveform Gradient -->
+    <linearGradient id="waveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1be7de" stop-opacity="0.0"/>
+      <stop offset="18%" stop-color="#1be7de" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#ffd466" stop-opacity="1.0"/>
+      <stop offset="82%" stop-color="#ff294c" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ff294c" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Title Crimson Accent -->
+    <linearGradient id="titleRed" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff4b3e"/>
+      <stop offset="50%" stop-color="#ff2448"/>
+      <stop offset="100%" stop-color="#ff7a3d"/>
+    </linearGradient>
+
+    <!-- Warm Gold Constellation Gradient -->
+    <linearGradient id="shrimpGold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffe599"/>
+      <stop offset="55%" stop-color="#ff9947"/>
+      <stop offset="100%" stop-color="#ff2e51"/>
+    </linearGradient>
+
+    <!-- Subtle Glow Filters -->
+    <filter id="glowSoft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="glowCyan" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="12" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Sun Horizontal Retro Slices Clip Mask -->
+    <mask id="sunSlices">
+      <rect x="0" y="0" width="1600" height="1600" fill="white"/>
+      <rect x="460" y="648" width="680" height="8" fill="black"/>
+      <rect x="460" y="676" width="680" height="11" fill="black"/>
+      <rect x="460" y="707" width="680" height="15" fill="black"/>
+      <rect x="460" y="742" width="680" height="20" fill="black"/>
+      <rect x="460" y="780" width="680" height="26" fill="black"/>
+      <rect x="460" y="822" width="680" height="34" fill="black"/>
+    </mask>
+
+    <!-- Clip for Lower Perspective Horizon Plane -->
+    <clipPath id="horizonClip">
+      <rect x="76" y="826" width="1448" height="394"/>
+    </clipPath>
+  </defs>
+
+  <!-- 1. BACKGROUND -->
+  <rect x="0" y="0" width="1600" height="1600" fill="url(#skyBg)"/>
+
+  <!-- 2. SUBTLE VINYL GROOVE / ECHO ORBITAL RINGS -->
+  <g fill="none" stroke-opacity="0.16">
+    <circle cx="800" cy="610" r="350" stroke="#22e3d8" stroke-width="1.4" stroke-dasharray="14 10"/>
+    <circle cx="800" cy="610" r="415" stroke="#f5efe6" stroke-width="1.0"/>
+    <circle cx="800" cy="610" r="490" stroke="#ff3855" stroke-width="1.2" stroke-dasharray="4 14"/>
+    <circle cx="800" cy="610" r="575" stroke="#22e3d8" stroke-width="0.9"/>
+    <circle cx="800" cy="610" r="660" stroke="#f5efe6" stroke-width="0.7" stroke-dasharray="2 18"/>
+  </g>
+
+  <!-- 3. STARFIELD + WINTER SNOW SPARKS (Musta Joulu) -->
+  <g fill="#f7f4ec">
+    <circle cx="170" cy="210" r="2.2" opacity="0.85"/>
+    <circle cx="245" cy="315" r="1.4" opacity="0.55"/>
+    <circle cx="320" cy="180" r="1.8" opacity="0.7"/>
+    <circle cx="410" cy="275" r="2.6" opacity="0.9"/>
+    <circle cx="290" cy="450" r="1.5" opacity="0.6"/>
+    <circle cx="185" cy="540" r="2.0" opacity="0.75"/>
+    <circle cx="485" cy="200" r="1.4" opacity="0.55"/>
+    <circle cx="620" cy="240" r="1.6" opacity="0.65"/>
+    <circle cx="980" cy="225" r="1.8" opacity="0.7"/>
+    <circle cx="1115" cy="195" r="2.4" opacity="0.85"/>
+    <circle cx="1230" cy="280" r="1.5" opacity="0.6"/>
+    <circle cx="1365" cy="220" r="2.2" opacity="0.8"/>
+    <circle cx="1430" cy="360" r="1.6" opacity="0.6"/>
+    <circle cx="1310" cy="465" r="2.0" opacity="0.75"/>
+    <circle cx="1420" cy="595" r="1.8" opacity="0.7"/>
+    <circle cx="215" cy="690" r="1.6" opacity="0.55"/>
+    <circle cx="350" cy="620" r="1.3" opacity="0.45"/>
+    <circle cx="1245" cy="665" r="1.5" opacity="0.5"/>
+    <!-- 4-point Nordic winter star glints -->
+    <g transform="translate(260,255)" opacity="0.9">
+      <path d="M0,-14 L2.5,-2.5 L14,0 L2.5,2.5 L0,14 L-2.5,2.5 L-14,0 L-2.5,-2.5 Z" fill="#ffe7a3"/>
+    </g>
+    <g transform="translate(1335,320)" opacity="0.88">
+      <path d="M0,-16 L2.8,-2.8 L16,0 L2.8,2.8 L0,16 L-2.8,2.8 L-16,0 L-2.8,-2.8 Z" fill="#8ff7f2"/>
+    </g>
+    <g transform="translate(445,390)" opacity="0.72">
+      <path d="M0,-9 L1.8,-1.8 L9,0 L1.8,1.8 L0,9 L-1.8,1.8 L-9,0 L-1.8,-1.8 Z" fill="#ffffff"/>
+    </g>
+    <g transform="translate(1155,540)" opacity="0.75">
+      <path d="M0,-10 L2,-2 L10,0 L2,2 L0,10 L-2,2 L-10,0 L-2,-2 Z" fill="#ff9e7d"/>
+    </g>
+  </g>
+
+  <!-- 4. CENTRAL GLOWING AURA & SYNTHWAVE SUN -->
+  <circle cx="800" cy="610" r="480" fill="url(#sunAura)"/>
+  <circle cx="800" cy="610" r="268" fill="url(#sunGrad)" mask="url(#sunSlices)" filter="url(#glowSoft)"/>
+
+  <!-- 5. GEOMETRIC AUDIO WAVEFORM / 4-OCTAVE FREQUENCY PULSE ACROSS THE SUN -->
+  <g filter="url(#glowCyan)">
+    <path d="M 120 610
+             L 335 610 L 360 582 L 385 638 L 410 568 L 435 655 L 462 515 L 490 705
+             L 522 440 L 555 762 L 590 360 L 625 815 L 660 470 L 692 695
+             L 724 530 L 758 665 L 792 495 L 826 710 L 860 395 L 895 795
+             L 930 430 L 964 740 L 998 510 L 1030 685 L 1062 558 L 1094 645
+             L 1126 588 L 1158 625 L 1190 610 L 1480 610"
+          fill="none" stroke="url(#waveGrad)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <!-- Crisp thin inner core waveform -->
+  <path d="M 240 610
+           L 335 610 L 360 582 L 385 638 L 410 568 L 435 655 L 462 515 L 490 705
+           L 522 440 L 555 762 L 590 360 L 625 815 L 660 470 L 692 695
+           L 724 530 L 758 665 L 792 495 L 826 710 L 860 395 L 895 795
+           L 930 430 L 964 740 L 998 510 L 1030 685 L 1062 558 L 1094 645
+           L 1126 588 L 1158 625 L 1190 610 L 1360 610"
+        fill="none" stroke="#ffffff" stroke-width="1.35" stroke-opacity="0.78" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 6. EASTER EGG MOTIFS WOVEN INTO CELESTIAL ARC -->
+  <!-- 6a. Night Bird Silhouette ascending toward top-left crescent (Yöhön lentää) -->
+  <g transform="translate(345, 365) rotate(-14)" fill="#f7f4ec" opacity="0.92" filter="url(#glowSoft)">
+    <path d="M 0,10 C 16,-16 44,-22 68,-12 C 44,-6 24,2 14,14 C 24,8 46,6 64,14 C 38,20 18,22 2,20 C -14,22 -34,14 -52,2 C -30,0 -12,4 0,10 Z"/>
+  </g>
+  <!-- Delicate crescent moon upper-left -->
+  <path d="M 218,348 A 34,34 0 1,0 264,394 A 27,27 0 1,1 218,348 Z" fill="#ffe7a3" opacity="0.88" filter="url(#glowSoft)"/>
+
+  <!-- 6b. Heraldic Golden-Crimson Celestial Shrimp Constellation upper-right (Katkarapukonsertto!) -->
+  <g transform="translate(1158, 372) rotate(16)" filter="url(#glowSoft)">
+    <!-- Graceful curved prawn body silhouette -->
+    <path d="M 28,-54
+             C 62,-44 82,-12 76,22
+             C 71,52 46,76 14,82
+             C -8,86 -28,78 -40,66
+             L -58,84 L -48,54 L -68,58 L -42,42
+             C -26,56 -4,60 16,54
+             C 36,48 48,30 48,10
+             C 48,-10 34,-26 14,-30
+             C 2,-32 -8,-28 -16,-22
+             L -32,-34 L -12,-46 C 0,-54 14,-58 28,-54 Z"
+          fill="url(#shrimpGold)" opacity="0.92"/>
+    <!-- Delicate sweeping shrimp antennae -->
+    <path d="M -24,-34 C -58,-54 -96,-48 -124,-22" fill="none" stroke="#ffe599" stroke-width="2.2" stroke-linecap="round" opacity="0.88"/>
+    <path d="M -20,-42 C -50,-74 -90,-78 -118,-56" fill="none" stroke="#ff9947" stroke-width="1.6" stroke-linecap="round" opacity="0.78"/>
+    <!-- Constellation nodes on segments -->
+    <circle cx="28" cy="-42" r="3.5" fill="#ffffff"/>
+    <circle cx="58" cy="-12" r="3.2" fill="#ffffff"/>
+    <circle cx="56" cy="24" r="3.5" fill="#ffffff"/>
+    <circle cx="30" cy="58" r="3.0" fill="#ffffff"/>
+    <circle cx="-12" cy="64" r="2.8" fill="#ffffff"/>
+    <circle cx="-54" cy="70" r="3.2" fill="#ffe599"/>
+  </g>
+
+  <!-- 6c. Tiny sharp geometric industrial fly glint near left wave (Paha Kärpänen) -->
+  <g transform="translate(275, 578) rotate(22)" opacity="0.88">
+    <ellipse cx="0" cy="0" rx="8" ry="5" fill="#ff3352"/>
+    <path d="M -2,-3 C -16,-20 -26,-10 -12,2 Z" fill="#22f0e6" opacity="0.75"/>
+    <path d="M 2,-3 C 16,-20 26,-10 12,2 Z" fill="#22f0e6" opacity="0.75"/>
+  </g>
+
+  <!-- 7. LOWER SYNTHWAVE HORIZON + PERSPECTIVE HIGHWAY + RED CAR (Nightdrive + Auto on punainen) -->
+  <g clip-path="url(#horizonClip)">
+    <!-- Ground gradient plane -->
+    <rect x="76" y="826" width="1448" height="394" fill="url(#horizonGlow)"/>
+
+    <!-- Perspective Synthwave Grid Lines -->
+    <g stroke="#22e3d8" stroke-opacity="0.34" stroke-width="1.4">
+      <!-- Horizontal receding lines -->
+      <line x1="76" y1="836" x2="1524" y2="836"/>
+      <line x1="76" y1="852" x2="1524" y2="852"/>
+      <line x1="76" y1="874" x2="1524" y2="874"/>
+      <line x1="76" y1="904" x2="1524" y2="904"/>
+      <line x1="76" y1="944" x2="1524" y2="944"/>
+      <line x1="76" y1="996" x2="1524" y2="996"/>
+      <line x1="76" y1="1062" x2="1524" y2="1062"/>
+      <line x1="76" y1="1144" x2="1524" y2="1144"/>
+      <!-- Perspective radiating meridians from vanishing point (800, 826) -->
+      <line x1="800" y1="826" x2="60" y2="1220"/>
+      <line x1="800" y1="826" x2="260" y2="1220"/>
+      <line x1="800" y1="826" x2="450" y2="1220"/>
+      <line x1="800" y1="826" x2="620" y2="1220"/>
+      <line x1="800" y1="826" x2="980" y2="1220"/>
+      <line x1="800" y1="826" x2="1150" y2="1220"/>
+      <line x1="800" y1="826" x2="1340" y2="1220"/>
+      <line x1="800" y1="826" x2="1540" y2="1220"/>
+    </g>
+
+    <!-- Perspective Nightdrive Highway -->
+    <polygon points="755,826 845,826 1050,1220 550,1220" fill="url(#roadGrad)"/>
+    <line x1="755" y1="826" x2="550" y2="1220" stroke="#22f0e6" stroke-width="2.5" opacity="0.85"/>
+    <line x1="845" y1="826" x2="1050" y2="1220" stroke="#22f0e6" stroke-width="2.5" opacity="0.85"/>
+    <!-- Center dashed highway stripes -->
+    <g fill="#ffe17d" opacity="0.9">
+      <polygon points="798,842 802,842 803,860 797,860"/>
+      <polygon points="796,878 804,878 806,908 794,908"/>
+      <polygon points="793,934 807,934 810,980 790,980"/>
+      <polygon points="789,1016 811,1016 816,1084 784,1084"/>
+      <polygon points="783,1130 817,1130 823,1212 777,1212"/>
+    </g>
+
+    <!-- Iconic Vivid Red Car Silhouette on the Highway (Auto on punainen!) -->
+    <g transform="translate(800, 962)" filter="url(#glowSoft)">
+      <!-- Tail-light neon reflection on wet asphalt -->
+      <ellipse cx="0" cy="48" rx="92" ry="18" fill="#ff1e42" opacity="0.48"/>
+      <!-- Sleek retro sports car rear silhouette -->
+      <path d="M -78,24 L -74,0 L -52,-22 L -36,-38 L 36,-38 L 52,-22 L 74,0 L 78,24 Z" fill="#e61938"/>
+      <!-- Rear windshield -->
+      <polygon points="-44,-20 -31,-34 31,-34 44,-20" fill="#121029"/>
+      <!-- Crisp crimson highlight roofline -->
+      <line x1="-32" y1="-36" x2="32" y2="-36" stroke="#ff9a76" stroke-width="2.5"/>
+      <!-- Rear spoiler -->
+      <rect x="-74" y="-8" width="148" height="6" rx="2" fill="#ff3352"/>
+      <!-- Glowing tail light bar -->
+      <rect x="-66" y="4" width="40" height="9" rx="2" fill="#ffdf70"/>
+      <rect x="26" y="4" width="40" height="9" rx="2" fill="#ffdf70"/>
+      <rect x="-26" y="6" width="52" height="5" fill="#ff1c3f"/>
+      <!-- Tires -->
+      <rect x="-72" y="22" width="24" height="14" rx="3" fill="#090a14"/>
+      <rect x="48" y="22" width="24" height="14" rx="3" fill="#090a14"/>
+    </g>
+
+    <!-- Bottom Fade into Clean Typography Panel -->
+    <rect x="76" y="1085" width="1448" height="135" fill="url(#horizonGlow)" opacity="0.5"/>
+    <linearGradient id="bottomFade" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#060712" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#060712" stop-opacity="0.98"/>
+    </linearGradient>
+    <rect x="76" y="1060" width="1448" height="162" fill="url(#bottomFade)"/>
+  </g>
+
+  <!-- 8. STYLIZED MINIMALIST PIANO KEYS HORIZON BAR (Hiljainen huone!) -->
+  <g transform="translate(800, 826)">
+    <!-- Subtle glowing horizon line -->
+    <line x1="-724" y1="0" x2="724" y2="0" stroke="#22f0e6" stroke-width="2.2" opacity="0.85" filter="url(#glowSoft)"/>
+    <!-- Delicate centered golden-ivory piano key motif -->
+    <g transform="translate(-182, -16)">
+      <!-- 14 ivory key ticks -->
+      <g fill="#f6f2e9" opacity="0.92">
+        <rect x="0" y="0" width="22" height="32" rx="2"/>
+        <rect x="26" y="0" width="22" height="32" rx="2"/>
+        <rect x="52" y="0" width="22" height="32" rx="2"/>
+        <rect x="78" y="0" width="22" height="32" rx="2"/>
+        <rect x="104" y="0" width="22" height="32" rx="2"/>
+        <rect x="130" y="0" width="22" height="32" rx="2"/>
+        <rect x="156" y="0" width="22" height="32" rx="2"/>
+        <rect x="182" y="0" width="22" height="32" rx="2"/>
+        <rect x="208" y="0" width="22" height="32" rx="2"/>
+        <rect x="234" y="0" width="22" height="32" rx="2"/>
+        <rect x="260" y="0" width="22" height="32" rx="2"/>
+        <rect x="286" y="0" width="22" height="32" rx="2"/>
+        <rect x="312" y="0" width="22" height="32" rx="2"/>
+        <rect x="338" y="0" width="22" height="32" rx="2"/>
+      </g>
+      <!-- Black sharps (C# major!) -->
+      <g fill="#090a18">
+        <rect x="16" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="42" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="94" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="120" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="146" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="198" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="224" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="276" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="302" y="0" width="14" height="19" rx="1.5"/>
+        <rect x="328" y="0" width="14" height="19" rx="1.5"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- 9. CLEAN GALLERY FRAME BORDER -->
+  <rect x="52" y="52" width="1496" height="1496" fill="none" stroke="#f4f0e6" stroke-opacity="0.22" stroke-width="2"/>
+  <rect x="76" y="76" width="1448" height="1448" fill="none" stroke="#22e3d8" stroke-opacity="0.16" stroke-width="1.2"/>
+
+  <!-- 10. TOP ARTIST TYPOGRAPHY: KAIKUKONE -->
+  <g text-anchor="middle">
+    <text x="800" y="168" dx="-14"
+          font-family="Lato, Noto Sans, DejaVu Sans, sans-serif"
+          font-size="44"
+          font-weight="300"
+          letter-spacing="28"
+          fill="#f4f0e6"
+          opacity="0.94">KAIKUKONE</text>
+    <line x1="650" y1="196" x2="950" y2="196" stroke="#22f0e6" stroke-width="1.5" opacity="0.65"/>
+  </g>
+
+  <!-- 11. BOTTOM ALBUM TITLE TYPOGRAPHY: AUTONOMINEN KAAOS -->
+  <g text-anchor="middle">
+    <text x="800" y="1312" dx="-7"
+          font-family="Lato, Noto Sans, DejaVu Sans, sans-serif"
+          font-size="112"
+          font-weight="900"
+          letter-spacing="14"
+          fill="#f7f4ec">AUTONOMINEN</text>
+
+    <text x="800" y="1434" dx="-13"
+          font-family="Lato, Noto Sans, DejaVu Sans, sans-serif"
+          font-size="126"
+          font-weight="900"
+          letter-spacing="26"
+          fill="url(#titleRed)"
+          filter="url(#glowSoft)">KAAOS</text>
+
+    <!-- Subtle catalog footer stamp -->
+    <text x="800" y="1492" dx="-4"
+          font-family="DejaVu Sans Mono, Noto Mono, monospace"
+          font-size="22"
+          letter-spacing="8"
+          fill="#9ab4c8"
+          opacity="0.72">STAGE V  ·  IX RAITAA  ·  LP-01</text>
+  </g>
+</svg>

@@ -246,6 +246,43 @@ def render_local_xpu_eval(
     return {"output": str(out_p), "elapsed_sec": round(dt, 2), "device": device, "pitch_fidelity": fidelity}
 
 
+def normalize_finnish_text(text: str) -> str:
+    """Normalize Finnish lyrics / ASR transcript for fair Character Error Rate (CER) comparison."""
+    import re
+
+    # Strip section tags like [Verse], [Chorus], [Spoken Word]
+    cleaned = re.sub(r"\[[^\]]*\]", " ", str(text or ""))
+    cleaned = cleaned.lower()
+    # Keep Finnish letters (a-z, ä, ö, å) and collapse whitespace
+    cleaned = re.sub(r"[^a-zäöå]+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def compute_finnish_cer(reference: str, hypothesis: str) -> dict[str, Any]:
+    """Compute Levenshtein Character Error Rate (CER) preserving Finnish `ä/ö/å` distinctions."""
+    ref = normalize_finnish_text(reference)
+    hyp = normalize_finnish_text(hypothesis)
+    if not ref:
+        return {"cer": 0.0 if not hyp else 1.0, "ref": ref, "hyp": hyp, "edits": len(hyp), "ref_chars": 0}
+    n, m = len(ref), len(hyp)
+    prev = list(range(m + 1))
+    for i in range(1, n + 1):
+        rc = ref[i - 1]
+        cur = [i] + [0] * m
+        for j in range(1, m + 1):
+            cost = 0 if rc == hyp[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        prev = cur
+    edits = int(prev[m])
+    return {
+        "cer": round(float(edits) / float(n), 4),
+        "ref": ref,
+        "hyp": hyp,
+        "edits": edits,
+        "ref_chars": n,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate a trained daw-instrument LoRA locally on Intel Arc XPU")
     parser.add_argument("--lora", type=Path, default=None, help="Path to trained PEFT LoRA adapter directory")

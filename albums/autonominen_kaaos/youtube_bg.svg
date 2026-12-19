@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+  <defs>
+    <radialGradient id="bgGrad" cx="30%" cy="48%" r="78%">
+      <stop offset="0%" stop-color="#1c153d"/>
+      <stop offset="45%" stop-color="#0d0d24"/>
+      <stop offset="100%" stop-color="#05060e"/>
+    </radialGradient>
+    <radialGradient id="coverGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff2e4f" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#1de6dc" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#05060e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22f0e6"/>
+      <stop offset="55%" stop-color="#ffd466"/>
+      <stop offset="100%" stop-color="#ff2b4a"/>
+    </linearGradient>
+    <linearGradient id="titleRed" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff4b3e"/>
+      <stop offset="55%" stop-color="#ff2448"/>
+      <stop offset="100%" stop-color="#ff7a3d"/>
+    </linearGradient>
+    <filter id="dropShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+    <clipPath id="coverRound">
+      <rect x="96" y="120" width="840" height="840" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- 1. Atmospheric Midnight Backdrop -->
+  <rect x="0" y="0" width="1920" height="1080" fill="url(#bgGrad)"/>
+
+  <!-- Subtle background vinyl rings -->
+  <g fill="none" stroke-opacity="0.08">
+    <circle cx="516" cy="540" r="490" stroke="#22f0e6" stroke-width="1.5" stroke-dasharray="14 12"/>
+    <circle cx="516" cy="540" r="570" stroke="#f5f1e8" stroke-width="1.0"/>
+    <circle cx="516" cy="540" r="660" stroke="#ff2e4f" stroke-width="1.2" stroke-dasharray="4 16"/>
+  </g>
+
+  <!-- Ambient glow behind cover -->
+  <circle cx="516" cy="540" r="510" fill="url(#coverGlow)"/>
+
+  <!-- Subtle outer frame -->
+  <rect x="36" y="36" width="1848" height="1008" rx="10" fill="none" stroke="#f4f0e6" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- 2. Left Column: Framed 840x840 Album Cover -->
+  <rect x="96" y="138" width="840" height="840" rx="14" fill="#000000" opacity="0.72" filter="url(#dropShadow)"/>
+  <g>
+    <rect x="96" y="120" width="840" height="840" rx="14" fill="#080918"/>
+    <image href="cover.png" x="96" y="120" width="840" height="840" clip-path="url(#coverRound)" preserveAspectRatio="xMidYMid slice"/>
+    <rect x="96" y="120" width="840" height="840" rx="14" fill="none" stroke="#f5f1e8" stroke-opacity="0.30" stroke-width="2.2"/>
+  </g>
+
+  <!-- 3. Right Column: Album Header -->
+  <g>
+    <text x="1008" y="158"
+          font-family="Lato, Noto Sans, DejaVu Sans, sans-serif"
+          font-size="26" font-weight="300" letter-spacing="14" fill="#8df5ef" opacity="0.92">KAIKUKONE</text>
+
+    <text x="1006" y="218"
+          font-family="Lato, Noto Sans, DejaVu Sans, sans-serif"
+          font-size="58" font-weight="900" letter-spacing="4" fill="#f7f4ec">AUTONOMINEN <tspan fill="url(#titleRed)">KAAOS</tspan></text>
+
+    <rect x="1008" y="242" width="816" height="3" rx="1.5" fill="url(#accentBar)" opacity="0.88"/>
+
+    <text x="1008" y="276"
+          font-family="DejaVu Sans Mono, Noto Mono, monospace"
+          font-size="18" letter-spacing="3" fill="#8fa8be" opacity="0.82">KOKO ALBUMI  ·  9 RAITAA  ·  16:24  ·  STAGE V DUAL-LORA</text>
+  </g>
+
+  <!-- 4. Tracklist Panel Container (ASS subtitle overlay renders dynamic active track highlight on top!) -->
+  <rect x="1008" y="302" width="816" height="424" rx="12" fill="#0b0d1f" fill-opacity="0.72" stroke="#22e3d8" stroke-opacity="0.20" stroke-width="1.4"/>
+
+  <!-- 5. Bottom Live Audio Spectrum Visualizer Bay -->
+  <rect x="1008" y="756" width="816" height="204" rx="12" fill="#070917" fill-opacity="0.88" stroke="#ff3552" stroke-opacity="0.28" stroke-width="1.4"/>
+  <text x="1028" y="784"
+        font-family="DejaVu Sans Mono, Noto Mono, monospace"
+        font-size="14" letter-spacing="4" fill="#6f8da6" opacity="0.80">AUDIO SPECTRUM  //  48 KHZ STEREO</text>
+  <line x1="1028" y1="796" x2="1804" y2="796" stroke="#22f0e6" stroke-opacity="0.16" stroke-width="1"/>
+</svg>

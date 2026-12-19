@@ -974,6 +974,235 @@ def discover_finnish_speech_pairs(
     return _make_pairs(selected_train, "train"), _make_pairs(selected_val, "val")
 
 
+def discover_stage5_finnish_vocal_pairs(
+    finnish_root: Path | str,
+    *,
+    max_train_pairs: int = 7200,
+    val_fraction: float = 0.05,
+    legato_notes_fraction: float = 0.65,
+    legato_f0_fraction: float = 0.20,
+    f0_notes_fraction: float = 0.15,
+    neutral_vocal_tag_fraction: float = 0.50,
+    seed: int = 105,
+) -> tuple[list[TrainingPair], list[TrainingPair]]:
+    """Build Stage 5 high-bandwidth multi-source Finnish TrainingPairs from `<finnish_root>/manifest.jsonl`.
+
+    Differences vs Stage 3/4:
+      - Uses per-source instrument codes (`voc_fi_common_voice`, `voc_fi_yodalingua`, `voc_fi_css10`,
+        `voc_fi_nord_parl`) so Stage 5 can balance native 32-48 kHz Common Voice, 24 kHz YodaLingua /
+        Nord-Parl, and 22 kHz studio CSS10 cleanly.
+      - Enforces speaker-disjoint train/val splitting and source-balanced selection up to `max_train_pairs`.
+      - Uses 50/50 neutral `[Verse]` vs `[Spoken Word]` tags so `vocal_language="fi"` transfers
+        cleanly to sustained singing without locking to speech delivery.
+    """
+    root = Path(finnish_root)
+    manifest_p = root / "manifest.jsonl"
+    if not manifest_p.is_file():
+        return [], []
+
+    rng = random.Random(seed)
+    records: list[dict[str, Any]] = []
+    for raw_line in manifest_p.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        rec = json.loads(raw_line)
+        wav_p = Path(rec["wav_path"])
+        if not wav_p.is_file():
+            continue
+        dur = float(rec.get("duration_sec", 0.0))
+        text = str(rec.get("text", "")).strip()
+        if dur < 2.8 or dur > 16.5 or len(text.split()) < 3:
+            continue
+        records.append(rec)
+
+    if not records:
+        return [], []
+
+    # Group by speaker_id for strict speaker-disjoint val split & disjoint same-speaker timbre refs
+    by_spk: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        spk = str(rec.get("speaker_id") or f"{rec.get('source', 'fi')}_{rec.get('gender', 'unknown')}")
+        by_spk.setdefault(spk, []).append(rec)
+
+    train_recs: list[dict[str, Any]] = []
+    val_recs: list[dict[str, Any]] = []
+    small_spks: list[list[dict[str, Any]]] = []
+    for spk in sorted(by_spk.keys()):
+        items = list(by_spk[spk])
+        rng.shuffle(items)
+        if len(items) >= 5:
+            n_val = max(1, int(round(len(items) * val_fraction)))
+            val_recs.extend(items[:n_val])
+            train_recs.extend(items[n_val:])
+        else:
+            small_spks.append(items)
+    if small_spks:
+        rng.shuffle(small_spks)
+        n_val_spks = max(1, int(round(len(small_spks) * val_fraction))) if len(small_spks) > 1 else 0
+        for g_items in small_spks[:n_val_spks]:
+            val_recs.extend(g_items)
+        for g_items in small_spks[n_val_spks:]:
+            train_recs.extend(g_items)
+
+    # Balance across available high-bandwidth sources (prefer 48kHz Common Voice + 24kHz YodaLingua/NordParl + CSS10)
+    by_src: dict[str, list[dict[str, Any]]] = {}
+    for r in train_recs:
+        src_name = str(r.get("source", "fi")).strip().lower() or "fi"
+        by_src.setdefault(src_name, []).append(r)
+    for lst in by_src.values():
+        rng.shuffle(lst)
+
+    selected_train: list[dict[str, Any]] = []
+    if max_train_pairs > 0 and len(by_src) > 1:
+        # Target weights prioritizing high-bandwidth multi-speaker data while keeping crisp studio CSS10
+        pref_weights = {
+            "common_voice": 0.38,
+            "eurospeech": 0.40,
+            "yodalingua": 0.35,
+            "nord_parl": 0.24,
+            "css10": 0.22,
+        }
+        w_sum = sum(pref_weights.get(s, 0.20) for s in by_src)
+        caps = {
+            s: min(len(lst), max(1, int(round(max_train_pairs * (pref_weights.get(s, 0.20) / max(1e-9, w_sum))))))
+            for s, lst in by_src.items()
+        }
+        taken: dict[str, int] = {}
+        for s in sorted(by_src.keys()):
+            c = caps[s]
+            selected_train.extend(by_src[s][:c])
+            taken[s] = c
+        # Top up round-robin from any remaining sources if some had fewer than their cap
+        while len(selected_train) < max_train_pairs:
+            progressed = False
+            for s in sorted(by_src.keys()):
+                if len(selected_train) >= max_train_pairs:
+                    break
+                if taken[s] < len(by_src[s]):
+                    selected_train.append(by_src[s][taken[s]])
+                    taken[s] += 1
+                    progressed = True
+            if not progressed:
+                break
+        selected_train = selected_train[:max_train_pairs]
+    else:
+        rng.shuffle(train_recs)
+        selected_train = train_recs[:max_train_pairs] if max_train_pairs > 0 else train_recs
+
+    rng.shuffle(val_recs)
+    val_cap = max(40, min(320, int(round(max(1, len(selected_train)) * val_fraction))))
+    selected_val = val_recs[:val_cap]
+
+    pool_by_spk: dict[str, list[dict[str, Any]]] = {}
+    pool_by_gender: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        spk = str(r.get("speaker_id") or "")
+        if spk:
+            pool_by_spk.setdefault(spk, []).append(r)
+        g = str(r.get("gender", "unknown")).lower()
+        pool_by_gender.setdefault(g, []).append(r)
+
+    def _make_pairs(recs: list[dict[str, Any]], split: str) -> list[TrainingPair]:
+        out: list[TrainingPair] = []
+        for idx, rec in enumerate(recs, start=1):
+            src = str(rec.get("source", "fi")).strip().lower() or "fi"
+            gender = str(rec.get("gender", "unknown")).lower()
+            g_word = "male" if gender == "male" else ("female" if gender == "female" else "natural")
+            use_neutral = rng.random() < neutral_vocal_tag_fraction
+            if use_neutral:
+                caption = (
+                    f"solo expressive clear {g_word} voice in finnish, "
+                    "crisp native finnish articulation, clean dry studio acapella vocals only, no instruments"
+                )
+                lyr_tag = "[Verse]"
+            else:
+                caption = (
+                    f"solo natural expressive {g_word} spoken word voice in finnish, "
+                    "clear crisp native finnish pronunciation, dry studio vocal only, no instruments"
+                )
+                lyr_tag = "[Spoken Word]"
+
+            spk = str(rec.get("speaker_id") or "")
+            ref_cands = [c for c in pool_by_spk.get(spk, []) if c["wav_path"] != rec["wav_path"]]
+            if not ref_cands:
+                ref_cands = [c for c in pool_by_gender.get(gender, []) if c["wav_path"] != rec["wav_path"]]
+            ref_rec = rng.choice(ref_cands) if ref_cands else None
+            use_ref = ref_rec is not None and rng.random() < 0.60
+
+            r_mode = rng.random()
+            if r_mode < legato_notes_fraction:
+                g_mode = "f0_legato_notes"
+            elif r_mode < legato_notes_fraction + legato_f0_fraction:
+                g_mode = "f0_legato"
+            elif r_mode < legato_notes_fraction + legato_f0_fraction + f0_notes_fraction:
+                g_mode = "f0_notes"
+            else:
+                g_mode = "f0"
+
+            dur = float(rec["duration_sec"])
+            ref_end = min(8.0, float(ref_rec["duration_sec"])) if (use_ref and ref_rec is not None) else 0.0
+            out.append(
+                TrainingPair(
+                    pair_id=f"s5_{split}_{src}_{idx:05d}",
+                    split=split,
+                    piece_id=f"s5_{src}_{rec['id']}",
+                    instrument_code=f"voc_fi_{src}",
+                    instrument_name=f"Finnish vocal ({src})",
+                    target_audio_path=str(rec["wav_path"]),
+                    target_start_sec=0.0,
+                    target_end_sec=round(min(dur, 16.0), 3),
+                    notes_path="",
+                    modality="both" if use_ref else "caption_only",
+                    caption=caption,
+                    ref_audio_path=str(ref_rec["wav_path"]) if (use_ref and ref_rec is not None) else None,
+                    ref_start_sec=0.0,
+                    ref_end_sec=round(ref_end, 3),
+                    lyrics=f"{lyr_tag}\n{rec['text'].strip()}",
+                    vocal_language="fi",
+                    guide_mode=g_mode,
+                    poly_fraction=0.0,
+                    max_voices=1,
+                )
+            )
+        return out
+
+    return _make_pairs(selected_train, "train"), _make_pairs(selected_val, "val")
+
+
+def build_stage5_vocal_epoch_indices(
+    instrument_codes: list[str],
+    *,
+    epoch_size: int = 4800,
+    fi_ratio: float = 0.68,
+    seed: int = 42,
+) -> list[int]:
+    """Stratified vocal-only epoch sampler with explicit Finnish vs 48kHz GTSinger singing ratio.
+
+    Guarantees `round(epoch_size * fi_ratio)` Finnish vocal samples (balanced across high-bandwidth
+    sources via `balance_strength=0.6`) and the remainder from 48 kHz studio GTSinger singing
+    (balanced across EN/DE/IT/ES).
+    """
+    fi_idx = [i for i, c in enumerate(instrument_codes) if instrument_family(c) == "finnish_vocal"]
+    sing_idx = [i for i, c in enumerate(instrument_codes) if instrument_family(c) != "finnish_vocal"]
+    if not fi_idx or not sing_idx:
+        return build_balanced_epoch_indices(instrument_codes, epoch_size=epoch_size, balance_strength=0.75, seed=seed)
+
+    n_fi = max(1, min(epoch_size - 1, int(round(epoch_size * float(fi_ratio)))))
+    n_sing = epoch_size - n_fi
+
+    fi_sub_codes = [instrument_codes[i] for i in fi_idx]
+    sing_sub_codes = [instrument_codes[i] for i in sing_idx]
+
+    # Balance sub-sources inside each bucket cleanly
+    fi_rel = build_balanced_epoch_indices(fi_sub_codes, epoch_size=n_fi, balance_strength=0.55, seed=seed + 11)
+    sing_rel = build_balanced_epoch_indices(sing_sub_codes, epoch_size=n_sing, balance_strength=0.80, seed=seed + 29)
+
+    selected = [fi_idx[j] for j in fi_rel] + [sing_idx[j] for j in sing_rel]
+    rng = random.Random(seed + 47)
+    rng.shuffle(selected)
+    return selected
+
+
 def classify_slakh_program(
     program_num: int | None,
     *,

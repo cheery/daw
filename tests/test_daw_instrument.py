@@ -573,8 +573,9 @@ def test_prefix_inpaint_composite_and_adapter_wiring(tmp_path):
     assert len(captured) == 1
     pl = captured[0]
     assert pl["config_path"] == "acestep-v15-xl-base"
-    assert abs(pl["lora_scale"] - 0.85) < 1e-6       # 4B XL vocal default!
-    assert abs(pl["guidance_scale"] - 2.5) < 1e-6    # Anchored default!
+    assert abs(pl["lora_scale"] - 0.82) < 1e-6       # Stage 5 4B XL vocal default!
+    assert abs(pl["guidance_scale"] - 2.6) < 1e-6    # Stage 5 vocal CFG default!
+    assert pl["steps"] == 32                         # Stage 5 vocal steps default!
     assert pl["prefix_samples"] == int(round(2.5 * sr))
     assert abs(pl["repainting_start"] - 2.5) < 1e-4
     assert abs(pl["repainting_end"] - 6.5) < 1e-4

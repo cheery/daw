@@ -24,6 +24,9 @@ os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/triton_cache")
 os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/torchinductor_cache")
 
 _REPO_ROOT = Path(__file__).resolve().parents[1] / ".venvs" / "repos" / "ACE-Step-1.5"
+_DAW_SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+if str(_DAW_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_DAW_SRC_ROOT))
 
 
 def _cleanup_gpu() -> None:
@@ -110,10 +113,23 @@ class _WarmSuperInstrumentState:
         self.device: str | None = None
         self.lora_path: str | None = None
         self.lora_scale: float | None = None
+        self.lyric_lora_scale: float | None = None
 
-    def ensure_loaded(self, config_path: str, device: str, lora_path: str | None, lora_scale: float) -> tuple[Any, bool, float]:
+    def ensure_loaded(
+        self,
+        config_path: str,
+        device: str,
+        lora_path: str | None,
+        lora_scale: float,
+        lyric_lora_scale: float = 1.0,
+    ) -> tuple[Any, bool, float]:
         import torch  # type: ignore
         from acestep.handler import AceStepHandler  # type: ignore
+        from daw_instrument.lora_utils import (
+            load_lyric_encoder_lora,
+            set_lyric_encoder_lora_scale,
+            unload_lyric_encoder_lora,
+        )
 
         t0 = time.perf_counter()
         if device == "auto":
@@ -135,6 +151,7 @@ class _WarmSuperInstrumentState:
                 self.dit = None
                 self.lora_path = None
                 self.lora_scale = None
+                self.lyric_lora_scale = None
                 _cleanup_gpu()
             dit = AceStepHandler()
             msg, ok = dit.initialize_service(
@@ -151,30 +168,39 @@ class _WarmSuperInstrumentState:
             self.device = device
             self.lora_path = None
             self.lora_scale = None
+            self.lyric_lora_scale = None
         else:
             warm_hit = True
 
         norm_lora = str(Path(lora_path).resolve()) if lora_path else None
         if norm_lora != self.lora_path:
-            if self.lora_path and hasattr(self.dit, "unload_lora"):
-                try:
-                    self.dit.unload_lora()
-                except Exception:  # noqa: BLE001
-                    pass
+            if self.lora_path:
+                unload_lyric_encoder_lora(self.dit)
+                if hasattr(self.dit, "unload_lora"):
+                    try:
+                        self.dit.unload_lora()
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.lora_path = None
                 self.lora_scale = None
+                self.lyric_lora_scale = None
             if norm_lora:
                 load_msg = self.dit.load_lora(norm_lora)
                 if str(load_msg).startswith("❌"):
                     raise RuntimeError(f"Failed to load LoRA {norm_lora!r}: {load_msg}")
+                load_lyric_encoder_lora(self.dit, norm_lora, scale=lyric_lora_scale)
                 self.lora_path = norm_lora
                 self.lora_scale = 1.0
+                self.lyric_lora_scale = lyric_lora_scale
             warm_hit = False if need_reinit else warm_hit
 
         if self.lora_path and hasattr(self.dit, "set_lora_scale"):
             if self.lora_scale is None or abs(self.lora_scale - lora_scale) > 1e-4:
                 self.dit.set_lora_scale(lora_scale)
                 self.lora_scale = lora_scale
+        if self.lora_path and (self.lyric_lora_scale is None or abs(self.lyric_lora_scale - lyric_lora_scale) > 1e-4):
+            set_lyric_encoder_lora_scale(self.dit, lyric_lora_scale)
+            self.lyric_lora_scale = lyric_lora_scale
 
         return self.dit, warm_hit, round(time.perf_counter() - t0, 2)
 
@@ -192,8 +218,11 @@ class _WarmSuperInstrumentState:
             device = str(job.get("device", "auto"))
             lora_path = job.get("lora_path")
             lora_scale = float(job.get("lora_scale", 1.0))
+            lyric_lora_scale = float(job.get("lyric_lora_scale", 1.0))
 
-            dit, warm_hit, load_sec = self.ensure_loaded(config_path, device, lora_path, lora_scale)
+            dit, warm_hit, load_sec = self.ensure_loaded(
+                config_path, device, lora_path, lora_scale, lyric_lora_scale=lyric_lora_scale
+            )
 
             t_gen0 = time.perf_counter()
             info = sf.info(guide_path)

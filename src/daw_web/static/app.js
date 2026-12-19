@@ -29,6 +29,11 @@
     scrollLeft: 0,
     // Piano roll state for selected track
     symbolic: { notes: [], lyrics: [], abc: "" },
+    symbolicLoadedKey: null,
+    symbolicDirty: false,
+    symbolicDirtyTrackId: null,
+    symbolicSaveTimer: null,
+    symbolicSavingPromise: null,
     prMinPitch: 36, // C2
     prMaxPitch: 84, // C6
     prZoomX: 2.5,   // horizontal zoom multiplier (1..10)
@@ -868,7 +873,142 @@
     if (state.isPlaying) startPlayback(state.playheadSec);
   }
 
-  async function selectTrack(trackId) {
+  function setSaveNotesLabel(mode) {
+    const btn = document.getElementById("btn-save-notes");
+    if (!btn) return;
+    if (mode === "dirty") btn.textContent = "Save Notes •";
+    else if (mode === "saving") btn.textContent = "Saving…";
+    else if (mode === "saved") btn.textContent = "✓ Saved";
+    else btn.textContent = "Save Notes";
+  }
+
+  function _symbolicEndBar() {
+    const ppq = (state.project && state.project.ppq) || 960;
+    const ticksPerBar = ppq * (beatsPerBar() || 4);
+    let maxBar = totalBarsCount() + 1;
+    for (const n of state.symbolic.notes || []) {
+      const endBar = Math.ceil(((n.start_tick || 0) + (n.duration_ticks || 1)) / ticksPerBar) + 1;
+      if (endBar > maxBar) maxBar = endBar;
+    }
+    for (const l of state.symbolic.lyrics || []) {
+      const tk = l.start_tick !== undefined ? l.start_tick : (l.tick || 0);
+      const endBar = Math.floor(tk / ticksPerBar) + 2;
+      if (endBar > maxBar) maxBar = endBar;
+    }
+    return maxBar;
+  }
+
+  async function saveSymbolicFull(trackIdOverride) {
+    const tid = trackIdOverride || state.symbolicDirtyTrackId || state.selectedTrackId;
+    if (!tid || !state.project) return;
+    if (state.symbolicSaveTimer) {
+      clearTimeout(state.symbolicSaveTimer);
+      state.symbolicSaveTimer = null;
+    }
+    const endBar = _symbolicEndBar();
+    const notesSnapshot = (state.symbolic.notes || []).slice();
+    const lyricsSnapshot = (state.symbolic.lyrics || []).slice();
+    state.symbolicDirty = false;
+    state.symbolicDirtyTrackId = null;
+    setSaveNotesLabel("saving");
+    const p = api(`/api/tracks/${encodeURIComponent(tid)}/symbolic`, {
+      method: "POST",
+      body: JSON.stringify({
+        start_bar: 1,
+        end_bar: endBar,
+        notes: notesSnapshot,
+        lyrics: lyricsSnapshot,
+      }),
+    })
+      .then(() => {
+        if (!state.symbolicDirty) setSaveNotesLabel("saved");
+      })
+      .catch((err) => {
+        state.symbolicDirty = true;
+        state.symbolicDirtyTrackId = tid;
+        setSaveNotesLabel("dirty");
+        showToast(`Auto-save failed: ${err.message || err}`, true);
+      })
+      .finally(() => {
+        if (state.symbolicSavingPromise === p) state.symbolicSavingPromise = null;
+      });
+    state.symbolicSavingPromise = p;
+    return p;
+  }
+
+  function markSymbolicDirty() {
+    if (!state.selectedTrackId || !state.project) return;
+    state.symbolicDirty = true;
+    state.symbolicDirtyTrackId = state.selectedTrackId;
+    setSaveNotesLabel("dirty");
+    if (state.symbolicSaveTimer) clearTimeout(state.symbolicSaveTimer);
+    state.symbolicSaveTimer = setTimeout(() => {
+      state.symbolicSaveTimer = null;
+      if (state.symbolicDirty) saveSymbolicFull();
+    }, 450);
+  }
+
+  async function flushSymbolicSave() {
+    if (state.symbolicSaveTimer) {
+      clearTimeout(state.symbolicSaveTimer);
+      state.symbolicSaveTimer = null;
+    }
+    if (state.symbolicDirty) {
+      await saveSymbolicFull();
+    } else if (state.symbolicSavingPromise) {
+      await state.symbolicSavingPromise;
+    }
+  }
+
+  function syncTrackControlsFromMetadata(track, sym) {
+    if (!track) return;
+    const clips = track.clips || [];
+    const lastClip = clips.length ? clips[clips.length - 1] : null;
+    const provParams = (lastClip && lastClip.provenance && lastClip.provenance.params) || {};
+    const takeParams = (lastClip && lastClip.params) || {};
+
+    // Restore track caption into Super-Instrument input
+    const trackCaption =
+      (track.identity && track.identity.prompt) ||
+      provParams.caption ||
+      takeParams.caption ||
+      "";
+    if (elSiCaption && trackCaption) {
+      elSiCaption.value = trackCaption;
+    }
+
+    // Restore lyrics into #si-lyrics (prefer symbolic.lyrics, fallback to active take provenance)
+    const siLyricsEl = document.getElementById("si-lyrics");
+    if (siLyricsEl) {
+      const symLyrs = (sym && sym.lyrics) || [];
+      let restored = "";
+      if (symLyrs.length) {
+        restored = symLyrs
+          .map((l) => String(l.text || "").trim())
+          .filter(Boolean)
+          .join(" / ")
+          .replace(/\n+/g, " / ");
+      } else if (provParams.lyrics && String(provParams.lyrics).trim() !== "[Instrumental]") {
+        restored = String(provParams.lyrics)
+          .trim()
+          .replace(/\n+/g, " / ");
+      }
+      siLyricsEl.value = restored;
+    }
+  }
+
+  async function selectTrack(trackId, opts = {}) {
+    const projId = (state.project && state.project.id) || "";
+    const loadKey = `${projId}:${trackId}`;
+    const alreadyLoaded = state.symbolicLoadedKey === loadKey;
+
+    // Never lose unsaved piano-roll edits when clicking track rows!
+    if (state.symbolicDirty) {
+      await flushSymbolicSave();
+    } else if (state.symbolicSavingPromise) {
+      await state.symbolicSavingPromise;
+    }
+
     state.selectedTrackId = trackId;
     const track = state.project.tracks.find((t) => t.id === trackId);
     elActiveLabel.textContent = track ? `Track: ${track.name} (${track.role}, ${track.renderer})` : "No track selected";
@@ -877,10 +1017,21 @@
     }
     if (!track) return;
     renderProvenancePanel(track);
+
+    // If clicking the already-loaded track in the same project, keep current piano roll intact!
+    if (alreadyLoaded && !opts.forceReload && state.symbolic && Array.isArray(state.symbolic.notes)) {
+      drawPianoRoll();
+      return;
+    }
     try {
       const sym = await api(`/api/tracks/${encodeURIComponent(trackId)}/symbolic`);
       state.symbolic = sym;
+      state.symbolicLoadedKey = loadKey;
+      state.symbolicDirty = false;
+      state.symbolicDirtyTrackId = null;
+      setSaveNotesLabel("default");
       elAbcInput.value = sym.abc || "";
+      syncTrackControlsFromMetadata(track, sym);
       drawPianoRoll();
       centerPianoRollView(false);
     } catch (_) {}
@@ -1313,6 +1464,7 @@
     if (hit) {
       state.symbolic.notes.splice(hit.index, 1);
       drawPianoRoll();
+      markSymbolicDirty();
     }
   });
 
@@ -1331,6 +1483,7 @@
       if (ev.shiftKey) {
         state.symbolic.notes.splice(hit.index, 1);
         drawPianoRoll();
+        markSymbolicDirty();
         return;
       }
       // Alt+Drag (or Ctrl+Drag) clones the clicked note so you can drag copies anywhere!
@@ -1382,8 +1535,10 @@
       origPitch: newNote.pitch,
       startTickAtDown: coords.snappedTick,
       lastPreviewPitch: newNote.pitch,
+      created: true,
     };
     drawPianoRoll();
+    markSymbolicDirty();
   });
 
   elPRCanvas.addEventListener("mousemove", (ev) => {
@@ -1415,28 +1570,23 @@
   });
 
   window.addEventListener("mouseup", () => {
-    state.prDrag = null;
+    if (state.prDrag) {
+      const d = state.prDrag;
+      state.prDrag = null;
+      const changed =
+        d.created ||
+        d.note.start_tick !== d.origStartTick ||
+        d.note.duration_ticks !== d.origDurTicks ||
+        d.note.pitch !== d.origPitch;
+      if (changed) markSymbolicDirty();
+    }
   });
 
   document.getElementById("btn-save-notes").addEventListener("click", async () => {
     if (!state.selectedTrackId) return;
-    const ppq = state.project.ppq || 960;
-    const t0 = (state.selStart - 1) * ppq * 4;
-    const t1 = (state.selEnd - 1) * ppq * 4;
-    const regionNotes = (state.symbolic.notes || []).filter((n) => n.start_tick >= t0 && n.start_tick < t1);
-    await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/symbolic`, {
-      method: "POST",
-      body: JSON.stringify({
-        start_bar: state.selStart,
-        end_bar: state.selEnd,
-        notes: regionNotes,
-        lyrics: (state.symbolic.lyrics || []).filter((l) => {
-          const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
-          return tk >= t0 && tk < t1;
-        }),
-      }),
-    });
-    showToast(`Saved ${regionNotes.length} notes in bars [${state.selStart}..${state.selEnd})`);
+    await saveSymbolicFull(state.selectedTrackId);
+    const totalN = (state.symbolic.notes || []).length;
+    showToast(`Saved ${totalN} notes`);
     await refreshProject(false);
   });
 
@@ -1548,7 +1698,8 @@
       });
     }
     drawPianoRoll();
-    showToast(`Pasted ${state.prClipboard.notes.length} notes at bar ${destStartBar} (remember Save Notes!)`);
+    markSymbolicDirty();
+    showToast(`Pasted ${state.prClipboard.notes.length} notes at bar ${destStartBar} (auto-saved)`);
     return true;
   }
 
@@ -1987,6 +2138,7 @@
 
     drawPianoRoll();
     centerPianoRollView(true);
+    markSymbolicDirty();
     const previewStr = newNotes.map((n) => n._syllable).join(" ");
     showToast(
       `Generated ${newNotes.length} ${isSpoken ? "spoken" : "melody"} notes [${sb}..${eb}): ${previewStr}`
@@ -2003,10 +2155,12 @@
       if (elSiCaption) elSiCaption.value = elSiPreset.value;
       const isSpoken = /spoken word|conversational speech|talking rhythm/i.test(elSiPreset.value);
       const isVoc = !isSpoken && (elSiPreset.value.includes("singing voice") || elSiPreset.value.includes("vocals"));
-      if (elSiCfg) elSiCfg.value = isVoc ? "2.5" : "2.0";
+      if (elSiCfg) elSiCfg.value = isSpoken ? "2.4" : isVoc ? "2.6" : "2.0";
+      const siSteps = document.getElementById("si-steps");
+      if (siSteps && (isVoc || isSpoken)) siSteps.value = "32";
       const siLoraScale = document.getElementById("si-lora-scale");
       if (siLoraScale) {
-        siLoraScale.value = isSpoken ? "0.60" : isVoc ? "0.85" : "";
+        siLoraScale.value = isSpoken ? "0.70" : isVoc ? "0.82" : "";
       }
       const siLang = document.getElementById("si-lang");
       if (siLang && elSiPreset.value.includes("in finnish")) siLang.value = "fi";
@@ -2057,24 +2211,59 @@
       const t0 = (sb - 1) * ppq * 4;
       const t1 = (eb - 1) * ppq * 4;
       const regionNotes = (state.symbolic.notes || []).filter((n) => n.start_tick >= t0 && n.start_tick < t1);
-      const regionLyrics = (state.symbolic.lyrics || []).filter((l) => {
+      let regionLyrics = (state.symbolic.lyrics || []).filter((l) => {
         const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
         return tk >= t0 && tk < t1;
       });
+
+      const siLyricsEl = document.getElementById("si-lyrics");
+      const siLangEl = document.getElementById("si-lang");
+      const rawLyrics = (siLyricsEl && siLyricsEl.value.trim()) || (elAiLyrics && elAiLyrics.value.trim()) || "";
+      const captionStr = (elSiCaption && elSiCaption.value.trim()) || "solo expressive musical instrument";
+      const isSpoken = /\b(spoken|speech|talking|narration|rap)\b/i.test(captionStr);
+      let formattedLyrics = "";
+      if (rawLyrics) {
+        const formattedLines = rawLyrics
+          .split(/\s*\/\s*/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .join("\n");
+        // Stage 5 Dual-LoRA: [Chorus] produces pure singing (vs 50% speech on [Verse])
+        const defaultTag = isSpoken ? "[Spoken Word]" : "[Chorus]";
+        formattedLyrics = formattedLines.startsWith("[") ? formattedLines : `${defaultTag}\n${formattedLines}`;
+        // Persist lyrics into symbolic lane so they never hide solely inside take.provenance.params!
+        if (regionLyrics.length === 0) {
+          const lyrEv = { start_tick: t0, text: formattedLyrics };
+          state.symbolic.lyrics = (state.symbolic.lyrics || [])
+            .filter((l) => {
+              const tk = l.start_tick !== undefined ? l.start_tick : l.tick;
+              return tk < t0 || tk >= t1;
+            })
+            .concat([lyrEv]);
+          regionLyrics = [lyrEv];
+        }
+        // Helpful syllable-vs-note check for Finnish clarity
+        const cleanWords = formattedLyrics.replace(/^\[[^\]]+\]\s*/gm, "").trim();
+        const estSyllables = (cleanWords.match(/[aeiouyäöå]+/gi) || []).length;
+        if (!isSpoken && regionNotes.length > 0 && estSyllables > Math.max(4, Math.round(regionNotes.length * 1.4))) {
+          showToast(
+            `Vinkki: ~${estSyllables} tavua vs ${regionNotes.length} nuottia — tarkempi tavu/nuotti-suhde vähentää änkytystä`,
+            false
+          );
+        }
+      }
 
       elSiRenderBtn.disabled = true;
       const startMs = Date.now();
       showToast(`Saving ${regionNotes.length} notes & rendering Super-Instrument [${sb}..${eb})…`);
       try {
-        await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/symbolic`, {
-          method: "POST",
-          body: JSON.stringify({ start_bar: sb, end_bar: eb, notes: regionNotes, lyrics: regionLyrics }),
-        });
+        await saveSymbolicFull(state.selectedTrackId);
         const siStepsEl = document.getElementById("si-steps");
+        const isVocalRender = Boolean(formattedLyrics);
         const params = {
-          caption: (elSiCaption && elSiCaption.value.trim()) || "solo expressive musical instrument",
-          guidance_scale: parseFloat((elSiCfg && elSiCfg.value) || "2.0") || 2.0,
-          steps: parseInt((siStepsEl && siStepsEl.value) || "24", 10) || 24,
+          caption: captionStr,
+          guidance_scale: parseFloat((elSiCfg && elSiCfg.value) || (isVocalRender ? "2.6" : "2.0")) || (isVocalRender ? 2.6 : 2.0),
+          steps: parseInt((siStepsEl && siStepsEl.value) || (isVocalRender ? "32" : "24"), 10) || (isVocalRender ? 32 : 24),
         };
         const siLoraScaleEl = document.getElementById("si-lora-scale");
         if (siLoraScaleEl && siLoraScaleEl.value.trim() !== "") {
@@ -2085,19 +2274,10 @@
         }
         if (elSiRef && elSiRef.value) params.reference_audio = elSiRef.value;
         if (elSiLora && elSiLora.value) params.lora_path = elSiLora.value;
-        const siLyricsEl = document.getElementById("si-lyrics");
-        const siLangEl = document.getElementById("si-lang");
-        const rawLyrics = (siLyricsEl && siLyricsEl.value.trim()) || (elAiLyrics && elAiLyrics.value.trim()) || "";
-        if (rawLyrics) {
-          const formattedLines = rawLyrics
-            .split(/\s*\/\s*/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .join("\n");
-          const isSpoken = /\b(spoken|speech|talking|narration|rap)\b/i.test(params.caption);
-          const defaultTag = isSpoken ? "[Spoken Word]" : "[Verse]";
-          params.lyrics = formattedLines.startsWith("[") ? formattedLines : `${defaultTag}\n${formattedLines}`;
+        if (formattedLyrics) {
+          params.lyrics = formattedLyrics;
           params.vocal_language = (siLangEl && siLangEl.value) || (elAiLang && elAiLang.value) || "fi";
+          params.lyric_lora_scale = 1.0;
         }
         await api(`/api/tracks/${encodeURIComponent(state.selectedTrackId)}/render`, {
           method: "POST",
